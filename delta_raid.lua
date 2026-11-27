@@ -18,6 +18,13 @@
 	rebuilt after every stop from the current spot, so the bot keeps moving towards the exit
 	and never walks back for something it passed; opened / taken / failed things are remembered
 	for the whole raid (twice failed = never again).
+	Inventory (v9): everything worth anything is taken while there is room ("even junk"); when the
+	bags are full the cheapest slot by POTENTIAL is dropped (Remotes.DropItem, the backpack's own
+	drop) for something clearly better. Potential of a slot = unit sell value x min(stack size,
+	units of it we can really get: what the slot holds + copies known on the loot ahead). The
+	slot tier list (delta_tiers.lua, generated from the game) gives the full-slot values. Never
+	dropped: weapons, ammo / magazines for our guns, the med kit, one food + one drink, starting
+	gear (protected list).
 	Values are what our traders pay: Price x the best Buy rate of Mihkel / Nurse / Blaze for the
 	item type x amount (x durability). Single items are taken by value per inventory slot,
 	stacks to the same item merge. What was seen where is counted in delta_loot_learn.json.
@@ -52,8 +59,8 @@ return function(lib, win, tab)
 	local g = tab:Group("Raid bot", 1, 260)
 	g:Enabled({ flag = "Raid enabled", default = false })
 	local statusLabel = g:Label("Raid: idle")
-	g:Slider("Min loot value", { min = 0, max = 20000, step = 100, default = 1500, format = function(v) return v .. " rub" end, flag = "Raid min value", info = "Containers (estimated), bodies and loose items worth less (to our traders) are skipped." })
-	g:Slider("Min value per slot", { min = 0, max = 10000, step = 100, default = 1200, format = function(v) return v .. " rub" end, flag = "Raid slot value", info = "An item is only taken when it pays at least this much for the inventory slot it uses. Stacks onto an item we carry are free." })
+	g:Slider("Min loot value", { min = 0, max = 20000, step = 100, default = 300, format = function(v) return v .. " rub" end, flag = "Raid min value", info = "Containers (estimated), bodies and loose items worth less (to our traders) are skipped." })
+	g:Slider("Min value per slot", { min = 0, max = 10000, step = 100, default = 0, format = function(v) return v .. " rub" end, flag = "Raid slot value", info = "An item is only taken when it pays at least this much for the inventory slot it uses. Stacks onto an item we carry are free." })
 	g:Slider("Detour value", { min = 1, max = 60, default = 10, format = function(v) return v .. " rub/st" end, flag = "Raid detour", info = "Loot is only added to the route when it pays this much per extra stud walked." })
 	g:Dropdown("Route end", { "Farthest exit", "Nearest exit" }, { default = "Farthest exit", flag = "Raid exit mode", info = "Farthest: crosses the map, looting on the way, then leaves there." })
 	g:Checkbox("Use silent aim & auto fire", { default = true, flag = "Raid silent", info = "Forces the combat tab's silent aim + auto fire on hostile bots during the raid." })
@@ -62,6 +69,19 @@ return function(lib, win, tab)
 	g:Checkbox("Avoid mines", { default = true, flag = "Raid mines" })
 	g:Checkbox("Shoot mines", { default = true, flag = "Raid shoot mines", info = "Shoots mines in sight from 15-60 studs before walking past them." })
 	local bestLabel = g:Label("Best per slot: (learning)")
+	g:Slider("Swap margin", { min = 0, max = 200, step = 5, default = 25, suffix = "%", flag = "Raid swap margin", info = "A full bag drops its cheapest slot only for something this much more valuable (by potential)." })
+	local recLabel = g:Label("Route recording: off")
+	g:Button("Record route: start", function() getgenv().__delta_route_rec(true) end)
+	g:Button("Record route: stop & save", function() getgenv().__delta_route_rec(false) end)
+	g:Button("Copy last route to clipboard", function()
+		local f = getgenv().__delta_route_last
+		if f and isfile(f) then
+			setclipboard(readfile(f))
+			lib:Log("Route copied: " .. f)
+		else
+			lib:Log("No route recorded yet")
+		end
+	end)
 	g:Checkbox("Skip locked areas", { default = true, flag = "Raid skip locked", info = "Ignores loot only reachable through the RedCard lab doors." })
 	g:Slider("Raid time limit", { min = 3, max = 40, default = 15, suffix = " min", flag = "Raid time" })
 	g:Slider("Leave at free slots", { min = 0, max = 20, default = 2, flag = "Raid leave slots", info = "Heads for the exit when this few inventory slots are left." })
@@ -154,12 +174,32 @@ return function(lib, win, tab)
 		if maxD and maxD > 0 and d then v *= math.clamp(d / maxD, 0, 1) end
 		return v
 	end
-	-- a full slot of this item (a whole stack)
+	local TIERS = getgenv().__delta_tiers or {}
+	-- a full slot of this item (a whole stack): the tier list, else computed live
 	local function fullSlotValue(id)
 		if id == "Rubles" then return 0 end
+		local t = TIERS[id]
+		if t then return t.slot end
 		local p, typ = price(id)
 		return p * (SELL[typ or ""] or 0.3) * stackSize(id)
 	end
+	-- one unit to us (no durability)
+	local function unitValue(id)
+		if id == "Rubles" then return 1 end
+		local t = TIERS[id]
+		if t then return t.price * t.rate end
+		local p, typ = price(id)
+		return p * (SELL[typ or ""] or 0.3)
+	end
+	-- copies of each item we know we can still pick up (refreshed by every scan)
+	local knownAvail = {}
+	-- potential of a slot holding `amount` of id (+ `extra` more known reachable)
+	local function potential(id, amount, extra)
+		local stack = stackSize(id)
+		if id == "Rubles" then return amount end
+		return unitValue(id) * math.min(stack, amount + (extra or 0))
+	end
+	getgenv().__delta_raid_tier = function(id) return TIERS[id] end
 
 	local LEARN = "skeetlib/delta_loot_learn.json"
 	local learn = {}
@@ -250,6 +290,81 @@ return function(lib, win, tab)
 		return false
 	end
 	local function gv() local me = rsMe() return me and me.Status.GameplayVariables end
+
+	-- our loot slots that may be dropped for something better: { item, pot }
+	local function lootSlots()
+		local me = rsMe()
+		if not me then return {} end
+		-- what our guns use
+		local mags, ammo = {}, {}
+		for _, it in me.Inventory:GetChildren() do
+			local p = ItemsList:FindFirstChild(it.Name) and ItemsList[it.Name]:FindFirstChild("ItemProperties")
+			local compat = p and p:FindFirstChild("CompatibleMagazines")
+			for _, m in compat and compat:GetChildren() or {} do
+				mags[m.Name] = true
+				local mp = ItemsList:FindFirstChild(m.Name) and ItemsList[m.Name]:FindFirstChild("ItemProperties")
+				if mp and mp:GetAttribute("AmmoType") then ammo[mp:GetAttribute("AmmoType")] = true end
+			end
+			local own = it:GetAttribute("LoadedAmmo") and p and p:GetAttribute("AmmoType")
+			if own then ammo[own] = true end
+			-- the gun's calibre from its default round (CompatibleMagazines is empty on some guns)
+			local rw = ReplicatedStorage.RangedWeapons:FindFirstChild(it.Name)
+			local def = rw and rw:GetAttribute("DefaultAmmo")
+			local dp = def and ItemsList:FindFirstChild(def) and ItemsList[def]:FindFirstChild("ItemProperties")
+			local cal = dp and dp:GetAttribute("SlotType")
+			if cal then ammo[cal] = true end
+		end
+		local list, keepFood, keepDrink = {}, true, true
+		local healNeed, bleedNeed = 3, 3
+		for _, cl in me.Inventory:GetChildren() do
+			local n = cl:FindFirstChild("Inventory")
+			for _, x in n and n:GetChildren() or {} do
+				local p = ItemsList:FindFirstChild(x.Name) and ItemsList[x.Name]:FindFirstChild("ItemProperties")
+				local typ = p and p:GetAttribute("ItemType")
+				local action = p and p:GetAttribute("ActionName")
+				local amt = tonumber(x:GetAttribute("Amount")) or 1
+				local keep = mags[x.Name] or (p and ammo[p:GetAttribute("SlotType") or ""])
+					or (typ == "Magazine" and p and ammo[p:GetAttribute("AmmoType") or ""]) or typ == "Key" or typ == "Equipment"
+				if action == "Heal" then
+					if (x.Name == "IFAK" or x.Name == "AI2") and healNeed > 0 then keep = true healNeed -= (x.Name == "IFAK" and 3 or amt) end
+					if (x.Name == "Bandage" or x.Name == "WoundDressing") and bleedNeed > 0 then keep = true bleedNeed -= amt end
+				end
+				if action == "Eat" and keepFood then keep, keepFood = true, false end
+				if action == "Drink" and keepDrink then keep, keepDrink = true, false end
+				if not keep then
+					table.insert(list, { item = x, pot = potential(x.Name, amt, knownAvail[x.Name]), value = itemValue(x) })
+				end
+			end
+		end
+		-- starting gear stays (the protected list, cheapest copies kept)
+		if FARM.unprotected then list = FARM.unprotected(list, function(e) return e.item end) end
+		table.sort(list, function(a, b) return a.pot < b.pot end)
+		return list
+	end
+	getgenv().__delta_raid_slots = function()
+		local out = {}
+		for _, e in lootSlots() do table.insert(out, string.format("%s x%s pot=%d", e.item.Name, tostring(e.item:GetAttribute("Amount") or 1), math.floor(e.pot))) end
+		return out
+	end
+	-- make room for an item of potential `pot`: drop the cheapest slot if it is worth it
+	local function makeRoom(pot, label)
+		local worst = lootSlots()[1]
+		if not worst then return false end
+		local margin = 1 + (flags["Raid swap margin"] or 25) / 100
+		if pot <= worst.pot * margin + 50 then return false end
+		status(string.format("dropping %s (%d) for %s (%d)", worst.item.Name, math.floor(worst.pot), label, math.floor(pot)))
+		pcall(function() Remotes.DropItem:FireServer(worst.item) end)
+		local t0 = os.clock()
+		while worst.item.Parent and worst.item.Parent.Name == "Inventory" and os.clock() - t0 < 1.5 do task.wait(0.05) end
+		task.wait(0.25)
+		return true
+	end
+	-- value of a slot's worth of loot to us right now: all of it while there is room,
+	-- only the gain over our worst slot once full
+	local function worstPot()
+		local w = lootSlots()[1]
+		return w and w.pot or 0
+	end
 	local function container() local v = gv() return v and v.CurrentContainer.Value end
 
 	---------------------------------------------------------------- locked areas
@@ -288,14 +403,26 @@ return function(lib, win, tab)
 	local function partOf(m) return m:IsA("BasePart") and m or m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart", true) end
 
 	-- what of these items is worth a slot: total value, slots it needs
+	-- what these items are worth to us: everything while there is room, once the bags are full
+	-- only what beats our worst slot (by potential)
+	local fullNow, worstNow = false, 0
 	local function takeable(items)
-		local minSlot = flags["Raid slot value"] or 1200
+		local minSlot = flags["Raid slot value"] or 0
 		local v, slots = 0, 0
 		for _, it in items do
 			local iv = itemValue(it)
-			if iv >= minSlot or (iv > 0 and mergeable(it.Name)) then
-				v += iv
-				if not mergeable(it.Name) then slots += 1 end
+			local merge = mergeable(it.Name)
+			if iv > 0 and (iv >= minSlot or merge) then
+				if fullNow and not merge then
+					local gain = potential(it.Name, tonumber(it:GetAttribute("Amount")) or 1, knownAvail[it.Name]) - worstNow
+					if gain > 0 then
+						v += gain
+						slots += 1
+					end
+				else
+					v += iv
+					if not merge then slots += 1 end
+				end
 			end
 		end
 		return v, slots
@@ -321,7 +448,27 @@ return function(lib, win, tab)
 
 	local function scanTargets()
 		local out = {}
-		local minV = flags["Raid min value"] or 1500
+		local minV = flags["Raid min value"] or 300
+		-- full bags: targets are worth only what they improve
+		fullNow = freeSlots() <= (flags["Raid leave slots"] or 2)
+		worstNow = fullNow and worstPot() or 0
+		-- copies we can still get: loose items, bodies, opened boxes (known contents)
+		table.clear(knownAvail)
+		local function seeAll(folder)
+			for _, x in folder and folder:GetChildren() or {} do
+				knownAvail[x.Name] = (knownAvail[x.Name] or 0) + (tonumber(x:GetAttribute("Amount")) or 1)
+			end
+		end
+		local contF = workspace:FindFirstChild("Containers")
+		for _, c in contF and contF:GetDescendants() or {} do
+			if c:IsA("Model") and c:FindFirstChild("Inventory") and not dead(c) then seeAll(c.Inventory) end
+		end
+		local dropF = workspace:FindFirstChild("DroppedItems")
+		for _, m in dropF and dropF:GetChildren() or {} do
+			if not dead(m) then
+				if m:FindFirstChild("Inventory") then seeAll(m.Inventory) else knownAvail[m.Name] = (knownAvail[m.Name] or 0) + (tonumber(m:GetAttribute("Amount")) or 1) end
+			end
+		end
 		local cont = workspace:FindFirstChild("Containers")
 		for _, c in cont and cont:GetDescendants() or {} do
 			if c:IsA("Model") and c:FindFirstChild("Inventory") and c:FindFirstChild("Properties") and not dead(c) then
@@ -337,6 +484,8 @@ return function(lib, win, tab)
 				else
 					v, known = estimate(kind)
 					slots = 3
+					-- full: an unopened box is worth what its average slot beats our worst
+					if fullNow then v = math.max(0, v - worstNow * 3) end
 				end
 				if v >= minV and partOf(c) then table.insert(out, { inst = c, kind = kind, value = v, known = known, type = "container", slots = slots }) end
 			end
@@ -351,8 +500,11 @@ return function(lib, win, tab)
 					if v >= minV then table.insert(out, { inst = m, kind = "Body", value = v, known = true, type = "body", slots = slots }) end
 				elseif not isSqueezed(m, part) then
 					local v = itemValue(m)
+					if fullNow and not mergeable(m.Name) then
+						v = math.max(0, potential(m.Name, tonumber(m:GetAttribute("Amount")) or 1, (knownAvail[m.Name] or 1) - 1) - worstNow)
+					end
 					if medNeeded(m.Name) then v = math.max(v, minV) end
-					if v >= minV and (v >= (flags["Raid slot value"] or 1200) or mergeable(m.Name) or medNeeded(m.Name)) then
+					if v >= minV and (v >= (flags["Raid slot value"] or 0) or mergeable(m.Name) or medNeeded(m.Name)) then
 						table.insert(out, { inst = m, kind = m:GetAttribute("DisplayName") or m.Name, value = v, known = true, type = "item", slots = mergeable(m.Name) and 0 or 1 })
 					end
 				end
@@ -1301,7 +1453,7 @@ return function(lib, win, tab)
 		local items = inv and inv:GetChildren() or {}
 		countSeen(items)
 		local total = takeable(items)
-		local minSlot = flags["Raid slot value"] or 1200
+		local minSlot = flags["Raid slot value"] or 0
 		-- hungry / thirsty: food and drink are worth a slot whatever they cost
 		local hunger, water = 1, 1
 		if FARM.needs then hunger, water = FARM.needs() end
@@ -1309,22 +1461,27 @@ return function(lib, win, tab)
 		local medsNow = medsCarried()
 		local function wanted(it)
 			local iv = itemValue(it)
-			if iv >= minSlot or (iv > 0 and mergeable(it.Name)) then return true end
+			if iv > 0 and (iv >= minSlot or mergeable(it.Name)) then return true end
 			local itp = ItemsList:FindFirstChild(it.Name)
 			local pr = itp and itp:FindFirstChild("ItemProperties")
 			local action = pr and pr:GetAttribute("ActionName")
 			return (action == "Eat" and hunger < low) or (action == "Drink" and water < low) or (action == "Heal" and (medsNow < 3 or medNeeded(it.Name)))
 		end
-		-- best per slot first; stacks that merge cost nothing so they go first
+		-- stacks that merge cost nothing so they go first, then the best by potential
+		local function pot(it) return potential(it.Name, tonumber(it:GetAttribute("Amount")) or 1, (knownAvail[it.Name] or 0) - (tonumber(it:GetAttribute("Amount")) or 1)) end
 		table.sort(items, function(a, b)
 			local ma, mb = mergeable(a.Name), mergeable(b.Name)
 			if ma ~= mb then return ma end
-			return itemValue(a) > itemValue(b)
+			return pot(a) > pot(b)
 		end)
 		local took = 0
 		for _, it in items do
-			if freeSlots() <= 0 and not mergeable(it.Name) then continue end
-			if it.Parent and wanted(it) then
+			if not it.Parent or not wanted(it) then continue end
+			if freeSlots() <= 0 and not mergeable(it.Name) then
+				-- full: swap our cheapest slot for it when it is clearly better
+				if not makeRoom(pot(it), it.Name) then continue end
+			end
+			if it.Parent then
 				pcall(function() Remotes.QuickMove:FireServer(it:GetAttribute("Slot"), it.Parent) end)
 				took += 1
 				task.wait(0.35 + math.random() * 0.2)
@@ -1370,6 +1527,13 @@ return function(lib, win, tab)
 			return false
 		end
 		if inDanger(workspace.CurrentCamera.CFrame.Position) then fight() end
+		if t.type == "item" and freeSlots() <= 0 and not mergeable(inst.Name) then
+			local amt = tonumber(inst:GetAttribute("Amount")) or 1
+			if not makeRoom(potential(inst.Name, amt, (knownAvail[inst.Name] or amt) - amt), inst.Name) then
+				opened[inst] = true -- not worth a slot of ours
+				return false
+			end
+		end
 		if t.type == "item" then
 			local ok, why = interact(inst, function() return inst.Parent == nil end)
 			getgenv().__delta_raid_why = ok and "taken" or ("take failed: " .. tostring(why))
@@ -1595,14 +1759,17 @@ return function(lib, win, tab)
 					break
 				end
 				local free = freeSlots()
-				if free <= (flags["Raid leave slots"] or 2) then
-					status("inventory full")
-					break
-				end
-				-- fresh route from here to the exit; the first stop is the next one
+				local full = free <= (flags["Raid leave slots"] or 2)
+				-- fresh route from here to the exit; the first stop is the next one. Full bags:
+				-- targets are scored by what they improve and any number of swaps is fine
 				local left = limit - (os.clock() - started)
 				local goal = chosenGoal or root.Position
-				local route = buildRoute(root.Position, goal, scanTargets(), free - (flags["Raid leave slots"] or 2), left * 12)
+				local targets = scanTargets()
+				local route = buildRoute(root.Position, goal, targets, full and 99 or (free - (flags["Raid leave slots"] or 2)), left * 12)
+				if full and #route == 0 then
+					status("bags full, nothing better on the way")
+					break
+				end
 				local t
 				for _, cand in route do
 					if reachable(cand, root.Position) then
@@ -1622,6 +1789,97 @@ return function(lib, win, tab)
 		end)
 		getgenv().__delta_force_silent = nil
 		if not ok then error(err, 0) end
+	end
+
+	---------------------------------------------------------------- route recorder
+	-- A player walks the map, the file gets a point every few studs and tags for what happened
+	-- there; written line by line (the extract teleport ends the script, the file stays).
+	--   # header ...
+	--   seconds,x,y,z[,tag]     tag: loot:<container>, take:<item>, hit:<hp lost>, exit
+	local rec = { on = false }
+	local function recWrite(line)
+		pcall(function()
+			if appendfile then appendfile(rec.file, line .. "\n") else writefile(rec.file, readfile(rec.file) .. line .. "\n") end
+		end)
+	end
+	getgenv().__delta_route_rec = function(start)
+		if start then
+			if rec.on then return lib:Log("Already recording") end
+			if not isfolder("skeetlib/routes") then makefolder("skeetlib/routes") end
+			rec.file = string.format("skeetlib/routes/delta_route_%d_%s.txt", game.PlaceId, os.date("%Y%m%d_%H%M%S"))
+			rec.on, rec.t0, rec.n, rec.last = true, os.clock(), 0, nil
+			writefile(rec.file, string.format("# Project Delta route | place %d | %s | seconds,x,y,z[,tag]\n", game.PlaceId, os.date("%Y-%m-%d %H:%M:%S")))
+			getgenv().__delta_route_last = rec.file
+			recLabel:SetText("Route recording: on")
+			lib:Log("Recording the route to " .. rec.file)
+		else
+			if not rec.on then return lib:Log("Not recording") end
+			rec.on = false
+			recWrite(string.format("# end | %d points | %.0f s", rec.n, os.clock() - rec.t0))
+			recLabel:SetText(string.format("Route recording: saved %d points", rec.n))
+			lib:Log("Route saved: " .. rec.file)
+		end
+	end
+	local function recPoint(tag)
+		local _, _, root = FARM.char()
+		if not root then return end
+		local p = root.Position
+		recWrite(string.format("%.1f,%.1f,%.1f,%.1f%s", os.clock() - rec.t0, p.X, p.Y, p.Z, tag and ("," .. tag) or ""))
+		rec.n += 1
+		rec.last = p
+		recLabel:SetText("Route recording: " .. rec.n .. " points")
+	end
+	do
+		local lastCont, lastHp, lastTick = nil, nil, 0
+		local recConn = RunService.Heartbeat:Connect(function()
+			if not rec.on then return end
+			local now = os.clock()
+			if now - lastTick < 0.25 then return end
+			lastTick = now
+			local c, hum, root = FARM.char()
+			if not root then return end
+			-- a point every 4 studs walked
+			if not rec.last or (root.Position - rec.last).Magnitude >= 4 then recPoint() end
+			-- opened something
+			local cont = container()
+			if cont ~= lastCont then
+				lastCont = cont
+				if cont then recPoint("loot:" .. (cont:GetAttribute("DisplayName") or cont.Name)) end
+			end
+			-- got hit
+			if hum then
+				if lastHp and hum.Health < lastHp - 2 then recPoint(string.format("hit:%d", math.floor(lastHp - hum.Health))) end
+				lastHp = hum.Health
+			end
+		end)
+		-- picked something up from the ground (an item disappearing next to us)
+		local dropF = workspace:FindFirstChild("DroppedItems")
+		local takeConn = dropF and dropF.ChildRemoved:Connect(function(m)
+			if not rec.on then return end
+			local _, _, root = FARM.char()
+			local ok, pos = pcall(function() return m:GetPivot().Position end)
+			if root and ok and (pos - root.Position).Magnitude < 14 then recPoint("take:" .. m.Name) end
+		end)
+		-- standing in an exit zone
+		local exitTick = 0
+		local exitConn = RunService.Heartbeat:Connect(function()
+			if not rec.on or os.clock() - exitTick < 2 then return end
+			exitTick = os.clock()
+			local _, _, root = FARM.char()
+			if not root then return end
+			for _, e in exits() do
+				if ((e.Position - root.Position) * Vector3.new(1, 0, 1)).Magnitude <= (e:GetAttribute("ZoneRadius") or 20) * 0.5 then
+					recPoint("exit")
+					break
+				end
+			end
+		end)
+		win:OnDestroy(function()
+			recConn:Disconnect()
+			exitConn:Disconnect()
+			if takeConn then takeConn:Disconnect() end
+			if rec.on then recWrite("# menu unloaded") end
+		end)
 	end
 
 	---------------------------------------------------------------- ESP: plan / targets

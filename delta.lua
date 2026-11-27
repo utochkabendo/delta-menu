@@ -64,6 +64,8 @@ if REMOTE then
 end
 
 local lib = loadstring(source("skeet.lua"))()
+-- slot tier list (delta_tiers.lua): id -> { tier, slot, price, stack, rate, type }
+pcall(function() getgenv().__delta_tiers = loadstring(source("delta_tiers.lua"), "=delta_tiers")() end)
 local win = lib:Window({ keys = { "Insert" } })
 local tabs = {
 	legit = win:Tab("legit"),
