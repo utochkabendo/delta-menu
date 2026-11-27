@@ -12,6 +12,21 @@
 	  Lab behind the RedCard doors (LabCardReader, KeyDoor=RedCard) - blocked for planning, so
 	    anything only reachable through it counts as locked.
 
+	Route (v8): one plan from where we stand to the chosen exit (the farthest one by default).
+	Loot is inserted where it costs the least detour (cheapest insertion), only while it pays
+	at least "Detour value" rubles per stud, fits the free slots and the time left. The plan is
+	rebuilt after every stop from the current spot, so the bot keeps moving towards the exit
+	and never walks back for something it passed; opened / taken / failed things are remembered
+	for the whole raid (twice failed = never again).
+	Values are what our traders pay: Price x the best Buy rate of Mihkel / Nurse / Blaze for the
+	item type x amount (x durability). Single items are taken by value per inventory slot,
+	stacks to the same item merge. What was seen where is counted in delta_loot_learn.json.
+	Unreachable things: a standing spot needs head room and a free eye line to the thing, loose
+	items squeezed between two surfaces (inside floors / ceilings) are dropped right away.
+	Fights: the bot turns to the enemy and the combat tab's silent aim + auto fire shoot (forced
+	on for bots during the raid, the menu values are not touched). Mines get a solid local
+	block around them (the path goes round) and are shot from a safe distance when in sight.
+
 	Interactions are the player's: aim at the thing, F (Loot / Take). Items move with QuickMove
 	(Z + click) out of the open container. Fights: camera aim on the head with the game's
 	ballistics (MuzzleVelocity, 70 st/s^2 drop, target lead), single taps through VIM mouse input,
@@ -37,7 +52,14 @@ return function(lib, win, tab)
 	local g = tab:Group("Raid bot", 1, 260)
 	g:Enabled({ flag = "Raid enabled", default = false })
 	local statusLabel = g:Label("Raid: idle")
-	g:Slider("Min loot value", { min = 0, max = 20000, step = 100, default = 1500, format = function(v) return v .. " rub" end, flag = "Raid min value", info = "Containers (estimated), bodies and items worth less are skipped. Single items under it are left in containers." })
+	g:Slider("Min loot value", { min = 0, max = 20000, step = 100, default = 1500, format = function(v) return v .. " rub" end, flag = "Raid min value", info = "Containers (estimated), bodies and loose items worth less (to our traders) are skipped." })
+	g:Slider("Min value per slot", { min = 0, max = 10000, step = 100, default = 1200, format = function(v) return v .. " rub" end, flag = "Raid slot value", info = "An item is only taken when it pays at least this much for the inventory slot it uses. Stacks onto an item we carry are free." })
+	g:Slider("Detour value", { min = 1, max = 60, default = 10, format = function(v) return v .. " rub/st" end, flag = "Raid detour", info = "Loot is only added to the route when it pays this much per extra stud walked." })
+	g:Dropdown("Route end", { "Farthest exit", "Nearest exit" }, { default = "Farthest exit", flag = "Raid exit mode", info = "Farthest: crosses the map, looting on the way, then leaves there." })
+	g:Checkbox("Use silent aim & auto fire", { default = true, flag = "Raid silent", info = "Forces the combat tab's silent aim + auto fire on hostile bots during the raid." })
+	g:Checkbox("Avoid mines", { default = true, flag = "Raid mines" })
+	g:Checkbox("Shoot mines", { default = true, flag = "Raid shoot mines", info = "Shoots mines in sight from 15-60 studs before walking past them." })
+	local bestLabel = g:Label("Best per slot: (learning)")
 	g:Checkbox("Skip locked areas", { default = true, flag = "Raid skip locked", info = "Ignores loot only reachable through the RedCard lab doors." })
 	g:Slider("Raid time limit", { min = 3, max = 40, default = 15, suffix = " min", flag = "Raid time" })
 	g:Slider("Leave at free slots", { min = 0, max = 20, default = 2, flag = "Raid leave slots", info = "Heads for the exit when this few inventory slots are left." })
@@ -59,6 +81,7 @@ return function(lib, win, tab)
 		getgenv().__delta_raid_task = nil
 		FARM.stopWalking()
 		FARM.stopAim()
+		getgenv().__delta_force_silent = nil
 		pcall(function() VIM:SendMouseButtonEvent(0, 0, 0, false, game, 0) end)
 		pcall(function() VIM:SendMouseButtonEvent(0, 0, 1, false, game, 0) end)
 		getgenv().__delta_raid_status("stopped")
@@ -91,9 +114,43 @@ return function(lib, win, tab)
 		local p = it and it:FindFirstChild("ItemProperties")
 		return p and tonumber(p:GetAttribute("Price")) or 0, p and p:GetAttribute("ItemType")
 	end
+	-- what our three traders pay per item type (best Buy rate of Mihkel / Nurse / Blaze)
+	local SELL = {
+		Barter = 0.6, Food = 0.75, Medical = 0.65, Ammo = 0.7, Grenade = 0.7, Filter = 0.65, Magazine = 0.5,
+		RepairKit = 0.5, Buildable = 0.55, Extra = 0.4, Front = 0.4, Handle = 0.4, Muzzle = 0.4, Sight = 0.4,
+		Stock = 0.4, Clothing = 0.35, RangedWeapon = 0.35, Visor = 0.4, HelmetMask = 0.4,
+	}
+	pcall(function()
+		local vt = require(ReplicatedStorage.Modules.UniversalTables).ReturnTable("Vendor")
+		for _, npc in { "Mihkel", "Nurse", "Blaze" } do
+			local tt = vt[npc] and vt[npc].TradeItemTypes
+			for typ, x in tt or {} do
+				if type(x) == "table" and tonumber(x.Buy) and tonumber(x.Buy) > (SELL[typ] or 0) then SELL[typ] = tonumber(x.Buy) end
+			end
+		end
+	end)
+	local function stackSize(id)
+		local it = ItemsList:FindFirstChild(id)
+		local p = it and it:FindFirstChild("ItemProperties")
+		return p and tonumber(p:GetAttribute("StackSize")) or 1
+	end
+	-- rubles to us for this item as it is (amount, durability)
 	local function itemValue(item)
-		local p = price(item.Name)
-		return p * (tonumber(item:GetAttribute("Amount")) or 1)
+		if item.Name == "Rubles" then return tonumber(item:GetAttribute("Amount")) or 0 end
+		local p, typ = price(item.Name)
+		local v = p * (SELL[typ or ""] or 0.3) * (tonumber(item:GetAttribute("Amount")) or 1)
+		local it = ItemsList:FindFirstChild(item.Name)
+		local pr = it and it:FindFirstChild("ItemProperties")
+		local maxD = pr and tonumber(pr:GetAttribute("OriginalMaxDurability") or pr:GetAttribute("MaxDurability"))
+		local d = tonumber(item:GetAttribute("Durability"))
+		if maxD and maxD > 0 and d then v *= math.clamp(d / maxD, 0, 1) end
+		return v
+	end
+	-- a full slot of this item (a whole stack)
+	local function fullSlotValue(id)
+		if id == "Rubles" then return 0 end
+		local p, typ = price(id)
+		return p * (SELL[typ or ""] or 0.3) * stackSize(id)
 	end
 
 	local LEARN = "skeetlib/delta_loot_learn.json"
@@ -119,6 +176,40 @@ return function(lib, win, tab)
 		learn[kind] = l
 		pcall(writefile, LEARN, HttpService:JSONEncode(learn))
 	end
+	-- how often each item shows up (containers, bodies): learn.__items[id] = { seen, amount }
+	local function countSeen(items)
+		learn.__items = learn.__items or {}
+		for _, it in items do
+			local e = learn.__items[it.Name] or { 0, 0 }
+			e[1] += 1
+			e[2] += tonumber(it:GetAttribute("Amount")) or 1
+			learn.__items[it.Name] = e
+		end
+		pcall(writefile, LEARN, HttpService:JSONEncode(learn))
+	end
+	-- best items for money: value per full slot x how often they come up
+	local function bestItems(n)
+		local rows = {}
+		for id, e in learn.__items or {} do
+			local v = fullSlotValue(id)
+			if v > 0 then table.insert(rows, { id = id, slot = v, seen = e[1], score = v * math.min(1, e[1] / 5) }) end
+		end
+		table.sort(rows, function(a, b) return a.score > b.score end)
+		local out = {}
+		for i = 1, math.min(n or 5, #rows) do table.insert(out, rows[i]) end
+		return out
+	end
+	local function showBest()
+		local parts = {}
+		for _, r in bestItems(4) do table.insert(parts, string.format("%s %.1fk", r.id, r.slot / 1000)) end
+		bestLabel:SetText(#parts > 0 and ("Best per slot: " .. table.concat(parts, ", ")) or "Best per slot: (learning)")
+	end
+	showBest()
+	getgenv().__delta_raid_best = function(n)
+		local out = {}
+		for _, r in bestItems(n or 20) do table.insert(out, string.format("%s: %d rub/slot, seen %dx", r.id, r.slot, r.seen)) end
+		return out
+	end
 
 	---------------------------------------------------------------- our inventory
 
@@ -136,6 +227,19 @@ return function(lib, win, tab)
 			end
 		end
 		return free
+	end
+	-- a partial stack of this item in our bags: taking more of it costs no slot
+	local function mergeable(id)
+		local me = rsMe()
+		local size = stackSize(id)
+		if size <= 1 then return false end
+		for _, it in me and me.Inventory:GetChildren() or {} do
+			local n = it:FindFirstChild("Inventory")
+			for _, x in n and n:GetChildren() or {} do
+				if x.Name == id and (tonumber(x:GetAttribute("Amount")) or 1) < size then return true end
+			end
+		end
+		return false
 	end
 	local function gv() local me = rsMe() return me and me.Status.GameplayVariables end
 	local function container() local v = gv() return v and v.CurrentContainer.Value end
@@ -164,40 +268,80 @@ return function(lib, win, tab)
 
 	local opened = {} -- container -> true (looted or empty)
 	local failed = {} -- target inst -> time it failed (skip for a while)
+	local failCount = {} -- target inst -> failures; 2 = never again this raid
 	local reachCache = {} -- inst -> path length or false
+	local function dead(inst) return opened[inst] or (failCount[inst] or 0) >= 2 end
+	local function fail(inst)
+		failed[inst] = os.clock()
+		failCount[inst] = (failCount[inst] or 0) + 1
+	end
 
 	local function partOf(m) return m:IsA("BasePart") and m or m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart", true) end
+
+	-- what of these items is worth a slot: total value, slots it needs
+	local function takeable(items)
+		local minSlot = flags["Raid slot value"] or 1200
+		local v, slots = 0, 0
+		for _, it in items do
+			local iv = itemValue(it)
+			if iv >= minSlot or (iv > 0 and mergeable(it.Name)) then
+				v += iv
+				if not mergeable(it.Name) then slots += 1 end
+			end
+		end
+		return v, slots
+	end
+
+	-- a loose item squeezed between two surfaces (inside a floor / ceiling): nobody gets there
+	local squeezeParams = RaycastParams.new()
+	squeezeParams.FilterType = Enum.RaycastFilterType.Exclude
+	local squeezed = {}
+	local function isSqueezed(m, part)
+		local c = squeezed[m]
+		if c ~= nil then return c end
+		squeezeParams.FilterDescendantsInstances = { m, LocalPlayer.Character, workspace.CurrentCamera, workspace:FindFirstChild("NoCollision"), workspace:FindFirstChild("RenderCulling"), workspace:FindFirstChild("DroppedItems") }
+		local p = part.Position
+		local up = workspace:Raycast(p, Vector3.new(0, 3.5, 0), squeezeParams)
+		local down = workspace:Raycast(p, Vector3.new(0, -3.5, 0), squeezeParams)
+		-- a slit no hand reaches into (shelves are higher than this; the standing spot and eye
+		-- line checks catch the rest)
+		c = up ~= nil and down ~= nil and (up.Position.Y - down.Position.Y) < 2.2
+		squeezed[m] = c
+		return c
+	end
 
 	local function scanTargets()
 		local out = {}
 		local minV = flags["Raid min value"] or 1500
 		local cont = workspace:FindFirstChild("Containers")
 		for _, c in cont and cont:GetDescendants() or {} do
-			if c:IsA("Model") and c:FindFirstChild("Inventory") and c:FindFirstChild("Properties") and not opened[c] then
+			if c:IsA("Model") and c:FindFirstChild("Inventory") and c:FindFirstChild("Properties") and not dead(c) then
 				local kind = c:GetAttribute("DisplayName") or c.Name
 				local items = c.Inventory:GetChildren()
-				local v, known
+				local v, known, slots
 				if #items > 0 then
-					v = 0
-					for _, it in items do v += itemValue(it) end
+					v, slots = takeable(items)
 					known = true
 				else
 					v, known = estimate(kind)
+					slots = 3
 				end
-				if v >= minV and partOf(c) then table.insert(out, { inst = c, kind = kind, value = v, known = known, type = "container" }) end
+				if v >= minV and partOf(c) then table.insert(out, { inst = c, kind = kind, value = v, known = known, type = "container", slots = slots }) end
 			end
 		end
 		local dropped = workspace:FindFirstChild("DroppedItems")
 		for _, m in dropped and dropped:GetChildren() or {} do
-			if not opened[m] and partOf(m) then
+			local part = not dead(m) and partOf(m)
+			if part then
 				if m:FindFirstChildOfClass("Humanoid") then
 					local inv = m:FindFirstChild("Inventory")
-					local v = 0
-					for _, it in inv and inv:GetChildren() or {} do v += itemValue(it) end
-					if v >= minV then table.insert(out, { inst = m, kind = "Body", value = v, known = true, type = "body" }) end
-				else
-					local v = price(m.Name)
-					if v >= minV then table.insert(out, { inst = m, kind = m:GetAttribute("DisplayName") or m.Name, value = v, known = true, type = "item" }) end
+					local v, slots = takeable(inv and inv:GetChildren() or {})
+					if v >= minV then table.insert(out, { inst = m, kind = "Body", value = v, known = true, type = "body", slots = slots }) end
+				elseif not isSqueezed(m, part) then
+					local v = itemValue(m)
+					if v >= minV and (v >= (flags["Raid slot value"] or 1200) or mergeable(m.Name)) then
+						table.insert(out, { inst = m, kind = m:GetAttribute("DisplayName") or m.Name, value = v, known = true, type = "item", slots = mergeable(m.Name) and 0 or 1 })
+					end
 				end
 			end
 		end
@@ -267,7 +411,15 @@ return function(lib, win, tab)
 		-- ground level first: tops of props are often "walkable" for the navmesh only
 		table.sort(tries, function(a, b) return a.Y < b.Y end)
 		local checked = 0
+		local headParams = RaycastParams.new()
+		headParams.FilterType = Enum.RaycastFilterType.Exclude
+		headParams.FilterDescendantsInstances = { t.inst, LocalPlayer.Character, workspace.CurrentCamera, workspace:FindFirstChild("NoCollision"), workspace:FindFirstChild("RenderCulling") }
 		for _, q in tries do
+			-- a person has to fit there (spots inside floors / under ceilings are out)
+			local roomy = workspace:Raycast(q - Vector3.new(0, 2.5, 0), Vector3.new(0, 5.5, 0), headParams) == nil
+			-- and the thing must be within reach of the eyes vertically
+			local dy = part.Position.Y - q.Y
+			if not roomy or dy > 4.5 or dy < -5 then continue end
 			-- only spots the thing can be used from with F (path checks for the first 6)
 			if checked < 6 and canUseFrom(q, t.inst, part) then
 				checked += 1
@@ -355,6 +507,111 @@ return function(lib, win, tab)
 		return nil, list
 	end
 
+	---------------------------------------------------------------- route
+	local function exitParts()
+		local out = {}
+		local f = workspace:FindFirstChild("NoCollision") and workspace.NoCollision:FindFirstChild("ExitLocations")
+		for _, e in f and f:GetChildren() or {} do
+			if e:IsA("BasePart") then table.insert(out, e) end
+		end
+		return out
+	end
+	local chosenExit, chosenGoal
+	local function chooseExit(from)
+		local list = {}
+		for _, e in exitParts() do
+			local goal = floorAt(e.Position, e) or e.Position
+			local len = pathLen(from, goal)
+			if len then table.insert(list, { e = e, goal = goal, len = len }) end
+		end
+		if #list == 0 then return nil end
+		local farthest = flags["Raid exit mode"] ~= "Nearest exit"
+		table.sort(list, function(a, b)
+			if farthest then return a.len > b.len end
+			return a.len < b.len
+		end)
+		chosenExit, chosenGoal = list[1].e, list[1].goal
+		return list[1]
+	end
+
+	-- cheapest-insertion route start -> exit; straight lines x1.3 for planning, real paths when walking
+	local function buildRoute(start, goal, list, freeSlotsNow, budget)
+		local nodes = { { pos = start }, { pos = goal } }
+		local function cost(a, b) return (a - b).Magnitude * 1.3 end
+		local length = cost(start, goal)
+		local slots = 0
+		local minRatio = flags["Raid detour"] or 10
+		local inRoute = {}
+		while true do
+			local best, bestRatio, bestAt, bestDelta
+			for _, t in list do
+				if not inRoute[t] and not (failed[t.inst] and os.clock() - failed[t.inst] < 120) then
+					local p = partOf(t.inst).Position
+					local s = t.slots or 1
+					if slots + s <= freeSlotsNow then
+						for i = 1, #nodes - 1 do
+							local a, b = nodes[i].pos, nodes[i + 1].pos
+							local delta = cost(a, p) + cost(p, b) - cost(a, b)
+							local ratio = t.value / (delta + 30)
+							if length + delta <= budget and (not bestRatio or ratio > bestRatio) then
+								best, bestRatio, bestAt, bestDelta = t, ratio, i, delta
+							end
+						end
+					end
+				end
+			end
+			if not best or bestRatio < minRatio then break end
+			table.insert(nodes, bestAt + 1, { pos = partOf(best.inst).Position, t = best })
+			inRoute[best] = true
+			length += bestDelta
+			slots += best.slots or 1
+		end
+		local route = {}
+		for i = 2, #nodes - 1 do table.insert(route, nodes[i].t) end
+		return route, length
+	end
+
+	---------------------------------------------------------------- mines
+	local mineFolder = Instance.new("Folder")
+	mineFolder.Name = HttpService:GenerateGUID(false)
+	mineFolder.Parent = workspace
+	local mineBlocks, mineShot = {}, {}
+	local function mines()
+		local out = {}
+		local zones = workspace:FindFirstChild("AiZones")
+		for _, z in zones and zones:GetChildren() or {} do
+			for _, m in z:GetChildren() do
+				if m:IsA("Model") and not m:FindFirstChildOfClass("Humanoid") and not string.find(m.Name, "Anomaly", 1, true) and partOf(m) then
+					table.insert(out, m)
+				end
+			end
+		end
+		return out
+	end
+	local function blockMines()
+		local _, _, root = FARM.char()
+		for m, b in mineBlocks do
+			if not m.Parent then b:Destroy() mineBlocks[m] = nil end
+		end
+		if not flags["Raid mines"] then return end
+		for _, m in mines() do
+			local p = partOf(m).Position
+			-- solid (only for us, it is local) so the navmesh surely carves it out; never on top of us
+			if not mineBlocks[m] and not (root and (root.Position - p).Magnitude < 6) then
+				local b = Instance.new("Part")
+				b.Anchored, b.CanCollide, b.CanQuery, b.CanTouch, b.CastShadow = true, true, false, false, false
+				b.Transparency = 1
+				b.Size = Vector3.new(7, 6, 7)
+				b.CFrame = CFrame.new(p + Vector3.new(0, 1.5, 0))
+				local mod = Instance.new("PathfindingModifier")
+				mod.Label = "BotBlock"
+				mod.Parent = b
+				b.Parent = mineFolder
+				mineBlocks[m] = b
+			end
+		end
+	end
+
 	---------------------------------------------------------------- combat
 
 	local fr
@@ -436,7 +693,12 @@ return function(lib, win, tab)
 		end
 		local a = ammo and AmmoTypes:FindFirstChild(ammo)
 		local v = a and tonumber(a:GetAttribute("MuzzleVelocity")) or 1300
-		effRange = v < 1500 and 50 or v < 2400 and 100 or 160
+		-- the silent aim corrects every shot, so the reach is the bullet's, not our aim's
+		if flags["Raid silent"] ~= false then
+			effRange = v < 1500 and 90 or v < 2400 and 170 or 260
+		else
+			effRange = v < 1500 and 50 or v < 2400 and 100 or 160
+		end
 		return v
 	end
 	local function equipGun()
@@ -647,6 +909,9 @@ return function(lib, win, tab)
 				mouse(1, false)
 				reload()
 				mouse(1, true)
+			elseif flags["Raid silent"] ~= false then
+				-- silent aim + auto fire (forced for the raid) pull the trigger themselves
+				lastShot = os.clock()
 			elseif ang < tol and os.clock() - lastShot > 0.22 + math.random() * 0.08 then
 				mouse(0, true)
 				task.wait(0.04)
@@ -667,6 +932,38 @@ return function(lib, win, tab)
 		return true
 	end
 	getgenv().__delta_raid_fight = fight
+
+	-- shoot mines in sight from a safe distance (they go off), at most one try each
+	local function shootMines()
+		if not flags["Raid shoot mines"] then return end
+		local cam = workspace.CurrentCamera
+		local eye = cam.CFrame.Position
+		for _, m in mines() do
+			local part = partOf(m)
+			local d = (part.Position - eye).Magnitude
+			if not mineShot[m] and d >= 15 and d <= 60 and canSee(eye, part, m) then
+				mineShot[m] = true
+				if not equipGun() then return end
+				FARM.stopWalking()
+				status(string.format("shooting a mine at %.0f st", d))
+				mouse(1, true)
+				FARM.setAimSpeed(14)
+				FARM.lookAt(part.Position, 1.2)
+				task.wait(0.15)
+				mouse(0, true)
+				task.wait(0.05)
+				mouse(0, false)
+				task.wait(0.9)
+				mouse(1, false)
+				FARM.stopAim()
+				FARM.setAimSpeed(7)
+				if not m.Parent and mineBlocks[m] then
+					mineBlocks[m]:Destroy()
+					mineBlocks[m] = nil
+				end
+			end
+		end
+	end
 
 	---------------------------------------------------------------- looting
 
@@ -697,14 +994,31 @@ return function(lib, win, tab)
 		local t0 = os.clock()
 		while inv and #inv:GetChildren() == 0 and os.clock() - t0 < 1.5 do task.wait(0.1) end
 		local items = inv and inv:GetChildren() or {}
-		local total = 0
-		for _, it in items do total += itemValue(it) end
-		local minItem = math.max(1, (flags["Raid min value"] or 1500) * 0.15)
-		table.sort(items, function(a, b) return itemValue(a) > itemValue(b) end)
+		countSeen(items)
+		local total = takeable(items)
+		local minSlot = flags["Raid slot value"] or 1200
+		-- hungry / thirsty: food and drink are worth a slot whatever they cost
+		local hunger, water = 1, 1
+		if FARM.needs then hunger, water = FARM.needs() end
+		local low = (flags["Farm eat at"] or 50) / 100
+		local function wanted(it)
+			local iv = itemValue(it)
+			if iv >= minSlot or (iv > 0 and mergeable(it.Name)) then return true end
+			local itp = ItemsList:FindFirstChild(it.Name)
+			local pr = itp and itp:FindFirstChild("ItemProperties")
+			local action = pr and pr:GetAttribute("ActionName")
+			return (action == "Eat" and hunger < low) or (action == "Drink" and water < low)
+		end
+		-- best per slot first; stacks that merge cost nothing so they go first
+		table.sort(items, function(a, b)
+			local ma, mb = mergeable(a.Name), mergeable(b.Name)
+			if ma ~= mb then return ma end
+			return itemValue(a) > itemValue(b)
+		end)
 		local took = 0
 		for _, it in items do
-			if freeSlots() <= 0 then break end
-			if it.Parent and itemValue(it) >= minItem then
+			if freeSlots() <= 0 and not mergeable(it.Name) then continue end
+			if it.Parent and wanted(it) then
 				pcall(function() Remotes.QuickMove:FireServer(it:GetAttribute("Slot"), it.Parent) end)
 				took += 1
 				task.wait(0.35 + math.random() * 0.2)
@@ -744,7 +1058,7 @@ return function(lib, win, tab)
 		end
 		if not walkOk then
 			getgenv().__delta_raid_why = "walk failed"
-			failed[inst] = os.clock()
+			fail(inst)
 			approachCache[inst] = nil -- try another spot next time
 			reachCache[inst] = nil
 			return false
@@ -752,17 +1066,18 @@ return function(lib, win, tab)
 		if t.type == "item" then
 			local ok, why = interact(inst, function() return inst.Parent == nil end)
 			getgenv().__delta_raid_why = ok and "taken" or ("take failed: " .. tostring(why))
-			opened[inst] = true
+			if ok then opened[inst] = true else fail(inst) end
 			return ok
 		end
 		local ok, why = interact(inst, function() return container() == inst end)
 		getgenv().__delta_raid_why = ok and "opened" or ("open failed: " .. tostring(why))
 		if not ok then
-			failed[inst] = os.clock()
+			fail(inst)
 			return false
 		end
 		local total, took = takeFrom(inst)
 		if t.type == "container" then learnFrom(t.kind, total) end
+		showBest()
 		opened[inst] = true
 		FARM.closeUI()
 		status(string.format("%s: %d rub inside, took %d", t.kind, total, took))
@@ -779,15 +1094,22 @@ return function(lib, win, tab)
 		end
 		return out
 	end
-	local function extract()
+	local function extract(useChosen)
 		local root = select(3, FARM.char())
 		if not root then return false end
 		-- walk to the floor under the zone's centre (the part floats above it)
 		local best, bestLen, bestGoal
-		for _, e in exits() do
-			local goal = floorAt(e.Position, e) or e.Position
-			local len = pathLen(root.Position, goal)
-			if len and (not bestLen or len < bestLen) then best, bestLen, bestGoal = e, len, goal end
+		if useChosen and chosenExit and chosenExit.Parent then
+			best, bestGoal = chosenExit, chosenGoal
+			bestLen = pathLen(root.Position, bestGoal)
+			if not bestLen then best = nil end
+		end
+		if not best then
+			for _, e in exits() do
+				local goal = floorAt(e.Position, e) or e.Position
+				local len = pathLen(root.Position, goal)
+				if len and (not bestLen or len < bestLen) then best, bestLen, bestGoal = e, len, goal end
+			end
 		end
 		if not best then
 			status("no reachable exit")
@@ -833,27 +1155,14 @@ return function(lib, win, tab)
 		if not root then return end
 		task.spawn(function()
 			status("planning...")
-			-- simulate the greedy order without moving
+			-- the route the run would take from here (unreachable stops dropped)
 			table.clear(plan)
-			local pos = root.Position
-			local simOpened = {}
 			local list = scanTargets()
-			for _ = 1, 10 do
-				local best, bestScore
-				for _, t in list do
-					if not simOpened[t.inst] then
-						local d = (partOf(t.inst).Position - pos).Magnitude
-						local s = t.value / (d * 1.35 + 40)
-						if not bestScore or s > bestScore then best, bestScore = t, s end
-					end
-				end
-				if not best then break end
-				simOpened[best.inst] = true
-				local len = reachable(best, root.Position)
-				if len then
-					table.insert(plan, best)
-					pos = partOf(best.inst).Position
-				end
+			local ex = chooseExit(root.Position)
+			if not ex then return status("no reachable exit") end
+			local route = buildRoute(root.Position, ex.goal, list, freeSlots(), (flags["Raid time"] or 15) * 60 * 12)
+			for _, t in route do
+				if reachable(t, root.Position) then table.insert(plan, t) end
 			end
 			local sum = 0
 			for _, t in plan do sum += t.value end
@@ -886,28 +1195,59 @@ return function(lib, win, tab)
 		if flags["Raid skip locked"] then blockLockedDoors() end
 		local started = os.clock()
 		local limit = (flags["Raid time"] or 15) * 60
-		maintainAmmo()
-		equipGun()
-		while os.clock() - started < limit do
-			local c, hum, root = FARM.char()
-			if not c then
-				status("dead")
-				return
-			end
-			fight()
-			if freeSlots() <= (flags["Raid leave slots"] or 2) then
-				status("inventory full")
-				break
-			end
-			local t = pickNext(root)
-			if not t then
-				status("nothing worth it left")
-				break
-			end
-			lootTarget(t)
-			topUp()
+		if flags["Raid silent"] ~= false then
+			getgenv().__delta_force_silent = {
+				["Silent enabled"] = true, ["Silent autofire"] = true, ["Silent bots"] = true, ["Silent players"] = false,
+				["Silent skip allies"] = true, ["Silent walls"] = true, ["Silent prediction"] = true, ["Silent only ads"] = false,
+				["Silent af key on"] = false, ["Silent hit chance"] = 100, ["Silent FOV"] = 18, ["Silent max distance"] = 250,
+				["Silent hitboxes"] = { Head = true, Chest = true }, ["Silent priority"] = "Head first", ["Silent af delay"] = 30,
+			}
 		end
-		extract()
+		local ok, err = pcall(function()
+			maintainAmmo()
+			equipGun()
+			blockMines()
+			local _, _, root0 = FARM.char()
+			local ex = root0 and chooseExit(root0.Position)
+			if ex then status(string.format("route end: exit %.0f st away", ex.len)) end
+			while os.clock() - started < limit do
+				local c, hum, root = FARM.char()
+				if not c then
+					status("dead")
+					return
+				end
+				fight()
+				blockMines()
+				shootMines()
+				if #threats(workspace.CurrentCamera.CFrame.Position) == 0 and FARM.feed and FARM.feed() then equipGun() end
+				local free = freeSlots()
+				if free <= (flags["Raid leave slots"] or 2) then
+					status("inventory full")
+					break
+				end
+				-- fresh route from here to the exit; the first stop is the next one
+				local left = limit - (os.clock() - started)
+				local goal = chosenGoal or root.Position
+				local route = buildRoute(root.Position, goal, scanTargets(), free - (flags["Raid leave slots"] or 2), left * 12)
+				local t
+				for _, cand in route do
+					if reachable(cand, root.Position) then
+						t = cand
+						break
+					end
+					fail(cand.inst)
+				end
+				if not t then
+					status("nothing worth it on the way")
+					break
+				end
+				lootTarget(t)
+				topUp()
+			end
+			extract(true)
+		end)
+		getgenv().__delta_force_silent = nil
+		if not ok then error(err, 0) end
 	end
 
 	---------------------------------------------------------------- ESP: plan / targets
@@ -957,6 +1297,8 @@ return function(lib, win, tab)
 
 	win:OnDestroy(function()
 		RunService:UnbindFromRenderStep("delta_raid_esp")
+		getgenv().__delta_force_silent = nil
+		mineFolder:Destroy()
 		local t = getgenv().__delta_raid_task
 		if t then pcall(task.cancel, t) end
 		getgenv().__delta_raid_task = nil

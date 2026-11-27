@@ -43,6 +43,19 @@ return function(lib, win, tab)
 		flag = "Farm keep types",
 		info = "Never sold or put in the vault. Weapons on your back/hip stay anyway.",
 	})
+	g:Checkbox("Protect starting gear", {
+		default = true,
+		flag = "Farm protect",
+		info = "Whatever you had (weapons, ammo, armour, food...) when the gear was remembered is never sold or put in the vault. Remembered automatically on the first farm run.",
+	})
+	local protectLabel = g:Label("Protected: nothing remembered")
+	g:Button("Remember my gear now", function() FARM.rememberGear(true) end)
+	g:Checkbox("Eat & drink", {
+		default = true,
+		flag = "Farm eat",
+		info = "Lobby: buys at the food/water machines. Raid: eats and drinks what it carries (cheapest first).",
+	})
+	g:Slider("Eat/drink below", { min = 10, max = 90, default = 50, suffix = "%", flag = "Farm eat at" })
 	g:Checkbox("Go to the raid after the vault", { default = true, flag = "Farm go raid" })
 	g:Dropdown("Raid", { "Metro Tunnels CO-OP", "Metro Tunnels PVP", "Estonian Border", "City-13" }, { default = "Metro Tunnels CO-OP", flag = "Farm raid map" })
 	g:Button("Go to vault & deposit now", function()
@@ -620,6 +633,201 @@ return function(lib, win, tab)
 	end
 	FARM.kept = kept
 
+	---------------------------------------------------------------- protected starting gear
+	-- by name and count (instances are new after every teleport): the first N of a name stay
+	local KEEP_FILE = "skeetlib/delta_farm_keep.json"
+	local protectedGear = nil
+	pcall(function()
+		if isfile(KEEP_FILE) then protectedGear = game:GetService("HttpService"):JSONDecode(readfile(KEEP_FILE)) end
+	end)
+	local function gearCounts()
+		local me = rsMe()
+		local counts = {}
+		for _, d in me and me.Inventory:GetDescendants() or {} do
+			if ReplicatedStorage.ItemsList:FindFirstChild(d.Name) and d.Name ~= "Rubles" then
+				counts[d.Name] = (counts[d.Name] or 0) + 1
+			end
+		end
+		return counts
+	end
+	local function showProtected()
+		local n = 0
+		for _, c in protectedGear or {} do n += c end
+		protectLabel:SetText(protectedGear and ("Protected: " .. n .. " items") or "Protected: nothing remembered")
+	end
+	function FARM.rememberGear(force)
+		if protectedGear and not force then return end
+		local counts = gearCounts()
+		if not next(counts) then return end
+		protectedGear = counts
+		pcall(writefile, KEEP_FILE, game:GetService("HttpService"):JSONEncode(counts))
+		showProtected()
+		lib:Log("Farm: starting gear remembered")
+	end
+	showProtected()
+	-- drop protected items from a candidate list (the first ones of each name are kept)
+	local function unprotected(list, getItem)
+		if not (flags["Farm protect"] ~= false and protectedGear) then return list end
+		local left = table.clone(protectedGear)
+		local out = {}
+		for _, e in list do
+			local item = getItem and getItem(e) or e
+			if (left[item.Name] or 0) > 0 then
+				left[item.Name] -= 1
+			else
+				table.insert(out, e)
+			end
+		end
+		return out
+	end
+	FARM.unprotected = unprotected
+
+	---------------------------------------------------------------- eating & drinking
+	-- needs from Status.GameplayVariables.Hunger / Hydration (Value / Max)
+	function FARM.needs()
+		local me = rsMe()
+		local gvf = me and me.Status.GameplayVariables
+		local function r(n)
+			local f = gvf and gvf:FindFirstChild(n)
+			local v, m = f and tonumber(f:GetAttribute("Value")), f and tonumber(f:GetAttribute("Max"))
+			return (v and m and m > 0) and v / m or 1
+		end
+		return r("Hunger"), r("Hydration")
+	end
+	-- something we carry to eat ("Eat") or drink ("Drink"), cheapest first, never protected
+	local function consumables(action)
+		local me = rsMe()
+		local out = {}
+		for _, d in me and me.Inventory:GetDescendants() or {} do
+			local it = ReplicatedStorage.ItemsList:FindFirstChild(d.Name)
+			local pr = it and it:FindFirstChild("ItemProperties")
+			if pr and pr:GetAttribute("ActionName") == action and d.Parent and d.Parent.Name == "Inventory" then
+				table.insert(out, { item = d, price = tonumber(pr:GetAttribute("Price")) or 0 })
+			end
+		end
+		table.sort(out, function(a, b) return a.price < b.price end)
+		return out
+	end
+	-- the player's way: put it on hotbar slot 8 (what pressing 8 over it in the backpack does),
+	-- 8 to take it, one click to use it
+	function FARM.consume(action)
+		local list = consumables(action)
+		local e = list[1]
+		if not e then return false end
+		local item = e.item
+		status((action == "Eat" and "eating " or "drinking ") .. item.Name)
+		closeUI()
+		pcall(function() Remotes.AddToHotbar:FireServer(item, "8") end)
+		task.wait(0.4 + math.random() * 0.2)
+		tap(Enum.KeyCode.Eight)
+		local me = rsMe()
+		local eq = me and me.Status.GameplayVariables:FindFirstChild("EquippedTool")
+		local t0 = os.clock()
+		while os.clock() - t0 < 2.5 and not (eq and eq.Value == item) do task.wait(0.05) end
+		if not (eq and eq.Value == item) then
+			status("could not take " .. item.Name .. " in hand")
+			return false
+		end
+		task.wait(0.9 + math.random() * 0.3) -- equip animation
+		local vp = workspace.CurrentCamera.ViewportSize
+		pcall(function() VIM:SendMouseButtonEvent(vp.X / 2, vp.Y / 2, 0, true, game, 0) end)
+		task.wait(0.08)
+		pcall(function() VIM:SendMouseButtonEvent(vp.X / 2, vp.Y / 2, 0, false, game, 0) end)
+		task.wait(3.5)
+		return true
+	end
+	-- eat / drink from the bag while below the threshold; true if anything was used
+	function FARM.feed()
+		if flags["Farm eat"] == false then return false end
+		local at = (flags["Farm eat at"] or 50) / 100
+		local used = false
+		for _ = 1, 4 do
+			local hunger, water = FARM.needs()
+			if water < at and FARM.consume("Drink") then
+				used = true
+			elseif hunger < at and FARM.consume("Eat") then
+				used = true
+			else
+				break
+			end
+		end
+		return used
+	end
+
+	-- lobby: the food / water machines (dialogue + the same Vendor call their option makes:
+	-- { Vendor = machine, ItemName = "Hunger" / "Hydration" }, 250 / 200 rub a go)
+	local function machineSpot(m)
+		local part = m:FindFirstChildWhichIsA("BasePart")
+		if not part then return nil end
+		local params = groundCheck()
+		local best
+		local _, _, root = char()
+		for k = 0, 11 do
+			local a = k / 12 * math.pi * 2
+			local p = part.Position + Vector3.new(math.cos(a) * 3.6, 0, math.sin(a) * 3.6)
+			local floor = workspace:Raycast(p + Vector3.new(0, 3, 0), Vector3.new(0, -10, 0), params)
+			if floor and not workspace:Raycast(floor.Position + Vector3.new(0, 0.5, 0), Vector3.new(0, 4, 0), params) then
+				local eye = floor.Position + Vector3.new(0, 4.5, 0)
+				local hit = workspace:Raycast(eye, part.Position - eye, params)
+				if hit and hit.Instance:IsDescendantOf(m) then
+					local q = floor.Position + Vector3.new(0, 3, 0)
+					local d = root and (q - root.Position).Magnitude or 0
+					if not best or d < best.d then best = { p = q, d = d, part = part } end
+				end
+			end
+		end
+		return best
+	end
+	local function useMachine(kind)
+		local name = kind == "Hydration" and "WaterMachine" or "FoodMachine"
+		local _, _, root = char()
+		if not root then return false end
+		local list = {}
+		for _, m in workspace:GetChildren() do
+			if m.Name == name and m:IsA("Model") then table.insert(list, { m = m, d = (m:GetPivot().Position - root.Position).Magnitude }) end
+		end
+		table.sort(list, function(a, b) return a.d < b.d end)
+		for _, e in list do
+			local spot = machineSpot(e.m)
+			if spot then
+				status("walking to the " .. (kind == "Hydration" and "water" or "food") .. " machine")
+				if walkTo(spot.p, 2, 60) then
+					lookAt(spot.part.Position, 1.5)
+					local am = aimedModel()
+					if am == e.m then
+						tap(Enum.KeyCode.F)
+						local t0 = os.clock()
+						while os.clock() - t0 < 1.5 and not speechOpen() do task.wait(0.05) end
+					end
+					stopAim()
+					local hunger, water = FARM.needs()
+					local bought = 0
+					while bought < 8 do
+						local cur = kind == "Hydration" and select(2, FARM.needs()) or (FARM.needs())
+						if cur >= 0.95 then break end
+						task.wait(0.6 + math.random() * 0.4)
+						local ok, res = pcall(function() return Remotes.Vendor:InvokeServer({ Vendor = e.m, ItemName = kind }) end)
+						if not ok or not res then break end
+						bought += 1
+						task.wait(0.5)
+					end
+					closeUI()
+					status(string.format("bought %s x%d", kind == "Hydration" and "water" or "food", bought))
+					return bought > 0
+				end
+			end
+		end
+		return false
+	end
+	function FARM.refuelLobby()
+		if flags["Farm eat"] == false or game.PlaceId ~= LOBBY then return end
+		local at = (flags["Farm eat at"] or 50) / 100
+		local hunger, water = FARM.needs()
+		-- in the lobby fill up whenever below the line, a raid is long
+		if water < math.max(at, 0.7) then useMachine("Hydration") end
+		if hunger < math.max(at, 0.7) then useMachine("Hunger") end
+	end
+
 	-- everything we carry that counts as loot: { item, slot, parent }
 	local TOP_WEAPON = { ItemBack1 = true, ItemBack2 = true, ItemHip1 = true }
 	local function lootList()
@@ -637,7 +845,7 @@ return function(lib, win, tab)
 				end
 			end
 		end
-		return out
+		return unprotected(out)
 	end
 
 	local function vaultFree()
@@ -791,6 +999,9 @@ return function(lib, win, tab)
 				if ok and p >= minP and (maxP >= 50000 or p <= maxP) then table.insert(out, { item = item, price = p }) end
 			end
 		end
+		-- the cheapest copies of a protected name are the ones that stay
+		table.sort(out, function(a, b) return a.price < b.price end)
+		out = unprotected(out, function(e) return e.item end)
 		table.sort(out, function(a, b) return a.price > b.price end)
 		return out
 	end
@@ -974,6 +1185,8 @@ return function(lib, win, tab)
 			status("Vault Manager not found")
 			return false
 		end
+		-- the first run remembers what you brought (never sold or stored)
+		FARM.rememberGear(false)
 		-- sell first, the rest goes to the vault
 		if flags["Sell enabled"] then
 			local n, r = sellRun(os.clock() + 300)
@@ -982,6 +1195,7 @@ return function(lib, win, tab)
 		local items = #lootList()
 		if items == 0 or not flags["Farm deposit"] then
 			status("nothing to deposit")
+			FARM.refuelLobby()
 			if flags["Farm go raid"] then FARM.goRaid() end
 			return true
 		end
@@ -995,6 +1209,7 @@ return function(lib, win, tab)
 		closeUI()
 		status(string.format("deposited %d item%s", moved, moved == 1 and "" or "s"))
 		lib:Log("Farm: deposited " .. moved .. " items")
+		FARM.refuelLobby()
 		if flags["Farm go raid"] then
 			task.wait(0.5 + math.random() * 0.5)
 			FARM.goRaid()

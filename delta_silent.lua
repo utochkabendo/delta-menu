@@ -27,8 +27,16 @@ return function(lib, win, tab)
 	local RunService = game:GetService("RunService")
 	local ReplicatedStorage = game:GetService("ReplicatedStorage")
 	local LocalPlayer = Players.LocalPlayer
-	local flags = lib.live
 	local env = getgenv()
+	-- the raid bot can force its own settings for the length of a raid
+	-- (getgenv().__delta_force_silent = { [flag] = value }); the menu values stay untouched
+	local flags = setmetatable({}, {
+		__index = function(_, k)
+			local o = env.__delta_force_silent
+			if type(o) == "table" and o[k] ~= nil then return o[k] end
+			return lib.live[k]
+		end,
+	})
 
 	local function rgb(r, g, b) return Color3.fromRGB(r, g, b) end
 	local WHITE, BLACK = Color3.new(1, 1, 1), Color3.new()
@@ -506,7 +514,7 @@ return function(lib, win, tab)
 			release()
 		end
 		local ok = flags["Silent enabled"] and flags["Silent autofire"] and target ~= nil
-			and not win.open
+			and (not win.open or env.__delta_force_silent ~= nil)
 			and UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter
 			and not UserInputService:GetFocusedTextBox()
 			and holdingGun()
