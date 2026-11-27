@@ -57,6 +57,8 @@ return function(lib, win, tab)
 	g:Slider("Detour value", { min = 1, max = 60, default = 10, format = function(v) return v .. " rub/st" end, flag = "Raid detour", info = "Loot is only added to the route when it pays this much per extra stud walked." })
 	g:Dropdown("Route end", { "Farthest exit", "Nearest exit" }, { default = "Farthest exit", flag = "Raid exit mode", info = "Farthest: crosses the map, looting on the way, then leaves there." })
 	g:Checkbox("Use silent aim & auto fire", { default = true, flag = "Raid silent", info = "Forces the combat tab's silent aim + auto fire on hostile bots during the raid." })
+	g:Checkbox("Need meds to start", { default = true, flag = "Raid need meds", info = "No raid without at least one bandage / medkit: bleeding kills without one." })
+	g:Checkbox("Avoid kill zones", { default = true, flag = "Raid danger zones", info = "Spots where we took a heavy hit are remembered (delta_raid_danger.json) and loot near them is skipped." })
 	g:Checkbox("Avoid mines", { default = true, flag = "Raid mines" })
 	g:Checkbox("Shoot mines", { default = true, flag = "Raid shoot mines", info = "Shoots mines in sight from 15-60 studs before walking past them." })
 	local bestLabel = g:Label("Best per slot: (learning)")
@@ -348,6 +350,24 @@ return function(lib, win, tab)
 				end
 			end
 		end
+		-- hostiles around each one (a pack guarding it is not worth our life)
+		local alive = {}
+		local zones = workspace:FindFirstChild("AiZones")
+		for _, z in zones and zones:GetChildren() or {} do
+			for _, m in z:GetChildren() do
+				local h = m:IsA("Model") and m:FindFirstChildOfClass("Humanoid")
+				local head = h and h.Health > 0 and m:FindFirstChild("Head")
+				if head and m:GetAttribute("Faction") and m:GetAttribute("Faction") ~= "Wastelanders" then table.insert(alive, head.Position) end
+			end
+		end
+		for _, t in out do
+			local p = partOf(t.inst).Position
+			local n = 0
+			for _, h in alive do
+				if (h - p).Magnitude < 50 then n += 1 end
+			end
+			t.danger = n
+		end
 		return out
 	end
 
@@ -548,7 +568,7 @@ return function(lib, win, tab)
 		while true do
 			local best, bestRatio, bestAt, bestDelta
 			for _, t in list do
-				if not inRoute[t] and not (failed[t.inst] and os.clock() - failed[t.inst] < 120) then
+				if not inRoute[t] and not (failed[t.inst] and os.clock() - failed[t.inst] < 120) and (t.danger or 0) < 2 and not inDangerZone(partOf(t.inst).Position) then
 					local p = partOf(t.inst).Position
 					local s = t.slots or 1
 					if slots + s <= freeSlotsNow then
@@ -617,6 +637,30 @@ return function(lib, win, tab)
 
 	---------------------------------------------------------------- combat
 
+	local lastHitAt = 0 -- last time we lost health
+	-- spots where a heavy hit landed (snipers we never saw): kept across raids
+	local DANGER_FILE = "skeetlib/delta_raid_danger.json"
+	local dangerZones = {}
+	pcall(function() dangerZones = HttpService:JSONDecode(readfile(DANGER_FILE)) end)
+	if type(dangerZones) ~= "table" then dangerZones = {} end
+	local function addDangerZone(p)
+		for _, z in dangerZones do
+			if (Vector3.new(z[1], z[2], z[3]) - p).Magnitude < 15 then
+				z[4] = (z[4] or 1) + 1
+				pcall(writefile, DANGER_FILE, HttpService:JSONEncode(dangerZones))
+				return
+			end
+		end
+		table.insert(dangerZones, { math.floor(p.X), math.floor(p.Y), math.floor(p.Z), 1 })
+		pcall(writefile, DANGER_FILE, HttpService:JSONEncode(dangerZones))
+	end
+	local function inDangerZone(p, r)
+		if not flags["Raid danger zones"] then return false end
+		for _, z in dangerZones do
+			if (Vector3.new(z[1], z[2], z[3]) - p).Magnitude < (r or 35) then return true end
+		end
+		return false
+	end
 	local fr
 	pcall(function() fr = require(ReplicatedStorage.Modules.FactionRelations) end)
 	local function hostile(bot)
@@ -854,6 +898,7 @@ return function(lib, win, tab)
 	end
 
 	local combatStats = { shots = 0, kills = 0 }
+	lastHitAt = 0
 	do
 		local lastHp
 		local hpConn
@@ -873,6 +918,8 @@ return function(lib, win, tab)
 						end
 					end
 				end
+				lastHitAt = os.clock()
+				if lastHp - hum.Health >= 25 and root and game.PlaceId == RAID_PLACE then addDangerZone(root.Position) end
 				logLine(string.format("HIT -%.0f (bots near: %s)", lastHp - hum.Health, table.concat(near, "; ")))
 			end
 			lastHp = hum.Health
@@ -882,7 +929,7 @@ return function(lib, win, tab)
 	getgenv().__delta_raid_combat = combatStats
 
 	-- fight until nothing hostile is visible; true when something was engaged
-	local function fight()
+	local function fightVisible()
 		if not flags["Raid fight"] then return false end
 		local _, hum, root = FARM.char()
 		if not root then return false end
@@ -939,6 +986,167 @@ return function(lib, win, tab)
 		FARM.setAimSpeed(7)
 		topUp()
 		return true
+	end
+	---------------------------------------------------------------- survival
+	-- danger = a hostile in sight, a hit in the last 6 s, or a hostile coming for us (any state
+	-- but Idle/Patrol/GotBored, or its Spotting meter rising) within 130 st.
+	local CALM = { Idle = true, Patrol = true, GotBored = true, [""] = true }
+	local function aggro(m)
+		local st = tostring(m:GetAttribute("State") or "")
+		return not CALM[st] or (tonumber(m:GetAttribute("Spotting")) or 0) > 0
+	end
+	local ignorePursuitUntil = 0
+	local function pursuers(eye, radius)
+		local out = {}
+		if os.clock() < ignorePursuitUntil then return out end
+		for _, m in bots() do
+			local d = (m.Head.Position - eye).Magnitude
+			if d <= radius and aggro(m) then table.insert(out, { bot = m, dist = d }) end
+		end
+		table.sort(out, function(a, b) return a.dist < b.dist end)
+		return out
+	end
+	local function hostilesNear(p, r)
+		local n = 0
+		for _, m in bots() do
+			if (m.Head.Position - p).Magnitude <= r then n += 1 end
+		end
+		return n
+	end
+	local function inDanger(eye)
+		if not flags["Raid fight"] then return false end
+		return #threats(eye) > 0 or os.clock() - lastHitAt < 6 or #pursuers(eye, 130) > 0
+	end
+	getgenv().__delta_raid_danger = function()
+		local eye = workspace.CurrentCamera.CFrame.Position
+		return #threats(eye), os.clock() - lastHitAt, #pursuers(eye, 130)
+	end
+
+	local function medsCarried()
+		local me = rsMe()
+		local n = 0
+		for _, d in me and me.Inventory:GetDescendants() or {} do
+			local it = ItemsList:FindFirstChild(d.Name)
+			local pr = it and it:FindFirstChild("ItemProperties")
+			if pr and pr:GetAttribute("ActionName") == "Heal" and d.Parent and d.Parent.Name == "Inventory" then n += 1 end
+		end
+		return n
+	end
+
+	-- a spot close by that none of these eyes can see (and we can walk to)
+	local coverParams = RaycastParams.new()
+	coverParams.FilterType = Enum.RaycastFilterType.Exclude
+	local function coverSpot(from, eyes)
+		coverParams.FilterDescendantsInstances = { LocalPlayer.Character, workspace.CurrentCamera, workspace:FindFirstChild("AiZones"), workspace:FindFirstChild("NoCollision"), workspace:FindFirstChild("RenderCulling") }
+		local cands = {}
+		for _, r in { 4, 7, 10, 14 } do
+			for k = 0, 11 do
+				local a = k / 12 * math.pi * 2
+				local q = floorAt(from + Vector3.new(math.cos(a) * r, 2, math.sin(a) * r), LocalPlayer.Character)
+				if q and math.abs(q.Y - from.Y) < 4 then table.insert(cands, { q = q, r = r }) end
+			end
+		end
+		for _, c in cands do
+			local hidden = true
+			for _, e in eyes do
+				-- head and chest of us standing there, both blocked
+				for _, h in { 1.5, 0.3 } do
+					local target = c.q + Vector3.new(0, h, 0)
+					if not workspace:Raycast(e, target - e, coverParams) then hidden = false break end
+				end
+				if not hidden then break end
+			end
+			if hidden then
+				local wps = FARM.computePath(from, c.q)
+				if wps then
+					local len = 0
+					for i = 2, #wps do len += (wps[i].Position - wps[i - 1].Position).Magnitude end
+					if len <= c.r * 2.2 + 4 then return c.q end
+				end
+			end
+		end
+		return nil
+	end
+
+	-- stand and fight / hide until it is quiet again
+	local function defend()
+		FARM.stopWalking()
+		if not equipGun() then status("no gun to defend with") end
+		local cam = workspace.CurrentCamera
+		local t0, lastCover, healTry = os.clock(), 0, 0
+		local ads = false
+		local engaged = false
+		while os.clock() - t0 < 60 do
+			local c, hum, root = FARM.char()
+			if not c then return engaged end
+			local eye = cam.CFrame.Position
+			local vis = threats(eye)
+			local purs = pursuers(eye, 130)
+			local sinceHit = os.clock() - lastHitAt
+			if #vis == 0 and #purs == 0 and sinceHit > 6 then break end
+			engaged = true
+			local hp = hum.Health / math.max(hum.MaxHealth, 1)
+			if loaded() == 0 then
+				if ads then mouse(1, false) ads = false end
+				reload()
+			elseif #vis > 0 then
+				-- in sight: turn onto it, the forced silent aim + auto fire shoot
+				local bot = vis[1].bot
+				local r2 = bot:FindFirstChild("HumanoidRootPart")
+				status(string.format("fight: %s at %.0f st (hp %d%%)", bot.Name, vis[1].dist, math.floor(hp * 100)))
+				if not ads then mouse(1, true) ads = true end
+				FARM.setAimSpeed(18)
+				FARM.setAim(solve(eye, bot.Head.Position, r2 and r2.AssemblyLinearVelocity or Vector3.zero, weaponSpeed() or 2000))
+				if flags["Raid silent"] == false then
+					local dir = (bot.Head.Position - eye).Unit
+					if cam.CFrame.LookVector:Dot(dir) > 0.9995 then
+						mouse(0, true) task.wait(0.04) mouse(0, false)
+					end
+				end
+			else
+				if ads then mouse(1, false) ads = false end
+				-- out of sight: face the way they come so the first peek gets shot
+				local near = purs[1] and purs[1].bot
+				if near then FARM.setAim(near.Head.Position) end
+				-- hurt, hit right now or more than one coming: get out of their sight
+				if (hp < 0.6 or sinceHit < 3 or #purs >= 2) and os.clock() - lastCover > 5 then
+					lastCover = os.clock()
+					local eyes = {}
+					for _, e in purs do table.insert(eyes, e.bot.Head.Position) end
+					if #eyes == 0 then
+						for _, m in bots() do
+							if (m.Head.Position - eye).Magnitude < 150 then table.insert(eyes, m.Head.Position) end
+						end
+					end
+					local spot = #eyes > 0 and coverSpot(root.Position, eyes)
+					if spot then
+						status("taking cover")
+						FARM.stopAim()
+						FARM.walkTo(spot, 1.5, 5)
+					end
+				end
+				local gvf = gv()
+				local bleeding = gvf and gvf:FindFirstChild("Bleeding") and (tonumber(gvf.Bleeding:GetAttribute("Value")) or 0) > 0
+				if (hp < 0.5 or bleeding) and os.clock() - healTry > 6 and FARM.consume then
+					healTry = os.clock()
+					status(string.format("healing (hp %d%%)", math.floor(hp * 100)))
+					if FARM.consume("Heal") then equipGun() end
+				end
+			end
+			task.wait(0.05)
+		end
+		if ads then mouse(1, false) end
+		FARM.stopAim()
+		FARM.setAimSpeed(7)
+		-- pursuers that never show up must not freeze the run
+		if os.clock() - t0 >= 60 then ignorePursuitUntil = os.clock() + 25 end
+		topUp()
+		return engaged
+	end
+	local function fight()
+		local eye = workspace.CurrentCamera.CFrame.Position
+		if not inDanger(eye) then return false end
+		return defend()
 	end
 	getgenv().__delta_raid_fight = fight
 
@@ -1010,13 +1218,14 @@ return function(lib, win, tab)
 		local hunger, water = 1, 1
 		if FARM.needs then hunger, water = FARM.needs() end
 		local low = (flags["Farm eat at"] or 50) / 100
+		local medsNow = medsCarried()
 		local function wanted(it)
 			local iv = itemValue(it)
 			if iv >= minSlot or (iv > 0 and mergeable(it.Name)) then return true end
 			local itp = ItemsList:FindFirstChild(it.Name)
 			local pr = itp and itp:FindFirstChild("ItemProperties")
 			local action = pr and pr:GetAttribute("ActionName")
-			return (action == "Eat" and hunger < low) or (action == "Drink" and water < low)
+			return (action == "Eat" and hunger < low) or (action == "Drink" and water < low) or (action == "Heal" and medsNow < 3)
 		end
 		-- best per slot first; stacks that merge cost nothing so they go first
 		table.sort(items, function(a, b)
@@ -1054,7 +1263,7 @@ return function(lib, win, tab)
 			end)
 			while not done do
 				local cam = workspace.CurrentCamera
-				if flags["Raid fight"] and #threats(cam.CFrame.Position) > 0 then
+				if inDanger(cam.CFrame.Position) then
 					FARM.stopWalking()
 					while not done do task.wait() end
 					fight()
@@ -1063,7 +1272,7 @@ return function(lib, win, tab)
 				task.wait(0.1)
 			end
 			if walkOk then break end
-			if done and not walkOk and #threats(workspace.CurrentCamera.CFrame.Position) == 0 then break end
+			if done and not walkOk and not inDanger(workspace.CurrentCamera.CFrame.Position) then break end
 		end
 		if not walkOk then
 			getgenv().__delta_raid_why = "walk failed"
@@ -1072,6 +1281,7 @@ return function(lib, win, tab)
 			reachCache[inst] = nil
 			return false
 		end
+		if inDanger(workspace.CurrentCamera.CFrame.Position) then fight() end
 		if t.type == "item" then
 			local ok, why = interact(inst, function() return inst.Parent == nil end)
 			getgenv().__delta_raid_why = ok and "taken" or ("take failed: " .. tostring(why))
@@ -1134,7 +1344,7 @@ return function(lib, win, tab)
 				done = true
 			end)
 			while not done do
-				if flags["Raid fight"] and #threats(workspace.CurrentCamera.CFrame.Position) > 0 then
+				if inDanger(workspace.CurrentCamera.CFrame.Position) then
 					FARM.stopWalking()
 					while not done do task.wait() end
 					fight()
@@ -1202,13 +1412,17 @@ return function(lib, win, tab)
 	getgenv().__delta_raid_run = function()
 		if game.PlaceId ~= RAID_PLACE then return status("not in Metro PVE") end
 		if flags["Raid skip locked"] then blockLockedDoors() end
+		if flags["Raid need meds"] ~= false and medsCarried() == 0 then
+			status("no bandage / medkit on us: not starting (bleeding would kill)")
+			return
+		end
 		local started = os.clock()
 		local limit = (flags["Raid time"] or 15) * 60
 		if flags["Raid silent"] ~= false then
 			getgenv().__delta_force_silent = {
 				["Silent enabled"] = true, ["Silent autofire"] = true, ["Silent bots"] = true, ["Silent players"] = false,
 				["Silent skip allies"] = true, ["Silent walls"] = true, ["Silent prediction"] = true, ["Silent only ads"] = false,
-				["Silent af key on"] = false, ["Silent hit chance"] = 100, ["Silent FOV"] = 18, ["Silent max distance"] = 250,
+				["Silent af key on"] = false, ["Silent hit chance"] = 100, ["Silent FOV"] = 18, ["Silent max distance"] = 180,
 				["Silent hitboxes"] = { Head = true, Chest = true }, ["Silent priority"] = "Head first", ["Silent af delay"] = 30,
 			}
 		end
@@ -1233,6 +1447,18 @@ return function(lib, win, tab)
 				-- nearly dry / starving with nothing to use: out while we still can
 				local hunger, water = 1, 1
 				if FARM.needs then hunger, water = FARM.needs() end
+				local _, hum2 = FARM.char()
+				if hum2 and hum2.Health / math.max(hum2.MaxHealth, 1) < 0.4 and medsCarried() == 0 then
+					status("hurt and nothing to heal with, leaving by the nearest exit")
+					urgent = true
+					break
+				end
+				local gvb = gv()
+				local bleeding = gvb and gvb:FindFirstChild("Bleeding") and (tonumber(gvb.Bleeding:GetAttribute("Value")) or 0) > 0
+				if hum2 and (bleeding or hum2.Health / math.max(hum2.MaxHealth, 1) < 0.7) and medsCarried() > 0 and not inDanger(workspace.CurrentCamera.CFrame.Position) then
+					status("patching up")
+					if FARM.consume("Heal") then equipGun() end
+				end
 				if water < 0.08 or hunger < 0.08 then
 					status("too thirsty / hungry, leaving by the nearest exit")
 					urgent = true
