@@ -319,7 +319,10 @@ return function(lib, win, tab)
 				local kind = c:GetAttribute("DisplayName") or c.Name
 				local items = c.Inventory:GetChildren()
 				local v, known, slots
-				if #items > 0 then
+				if #items == 0 and c:GetAttribute("CanSpawnLoot") ~= true then
+					-- opened before (by us or anyone) and emptied: the loot only spawns once
+					v, known, slots = 0, true, 0
+				elseif #items > 0 then
 					v, slots = takeable(items)
 					known = true
 				else
@@ -721,6 +724,12 @@ return function(lib, win, tab)
 		local tool = v and v.EquippedTool.Value
 		local me = rsMe()
 		local item = tool and me and me.Inventory:FindFirstChild(tool.Name)
+		-- the gun's own count first (the FPS controller, then internal magazines like the SKS)
+		local ctrl = getgenv().__delta_fps_ctrl
+		local b = type(ctrl) == "table" and rawget(ctrl, "Bullets")
+		local w = type(ctrl) == "table" and rawget(ctrl, "weapon")
+		if type(b) == "number" and w and tool and w.Name == tool.Name then return b end
+		if item and item:GetAttribute("LoadedAmmo") ~= nil then return item:GetAttribute("LoadedAmmo") end
 		local att = item and item:FindFirstChild("Attachments")
 		if not att then return nil end
 		for _, m in att:GetChildren() do
@@ -1036,7 +1045,7 @@ return function(lib, win, tab)
 		status(string.format("to %s (~%d rub)", t.kind, math.floor(t.value)))
 		local goal = approach(t, root.Position) or part.Position
 		local walkOk = false
-		local deadline = os.clock() + 90
+		local deadline = os.clock() + 60
 		while os.clock() < deadline do
 			local done = false
 			task.spawn(function()
@@ -1203,6 +1212,7 @@ return function(lib, win, tab)
 				["Silent hitboxes"] = { Head = true, Chest = true }, ["Silent priority"] = "Head first", ["Silent af delay"] = 30,
 			}
 		end
+		local urgent = false
 		local ok, err = pcall(function()
 			maintainAmmo()
 			equipGun()
@@ -1220,6 +1230,14 @@ return function(lib, win, tab)
 				blockMines()
 				shootMines()
 				if #threats(workspace.CurrentCamera.CFrame.Position) == 0 and FARM.feed and FARM.feed() then equipGun() end
+				-- nearly dry / starving with nothing to use: out while we still can
+				local hunger, water = 1, 1
+				if FARM.needs then hunger, water = FARM.needs() end
+				if water < 0.08 or hunger < 0.08 then
+					status("too thirsty / hungry, leaving by the nearest exit")
+					urgent = true
+					break
+				end
 				local free = freeSlots()
 				if free <= (flags["Raid leave slots"] or 2) then
 					status("inventory full")
@@ -1244,7 +1262,7 @@ return function(lib, win, tab)
 				lootTarget(t)
 				topUp()
 			end
-			extract(true)
+			extract(not urgent)
 		end)
 		getgenv().__delta_force_silent = nil
 		if not ok then error(err, 0) end

@@ -146,6 +146,11 @@ return function(lib, win, tab)
 		local p = hit.Position
 		local key = math.floor(p.X / 2) .. "," .. math.floor(p.Y / 4) .. "," .. math.floor(p.Z / 2)
 		if blocked[key] then return false end
+		-- a solid mark next to us fences us in (the navmesh carves a hole around it): those are
+		-- only ever soft, and solid ones expire too, a wrong one must not last the whole raid
+		local _, _, me = char()
+		if lifetime == nil and me and (me.Position - p).Magnitude < 6 then lifetime = 45 end
+		local solidTtl = lifetime == nil and 150 or nil
 		local b = Instance.new("Part")
 		-- wall marks sit inside the real wall: solid, so the navmesh surely carves them out.
 		-- stuck marks sit next to us: never solid (they used to fence the bot in)
@@ -158,14 +163,27 @@ return function(lib, win, tab)
 		mod.Parent = b
 		b.Parent = blockFolder
 		blocked[key] = b
-		if lifetime then
-			task.delay(lifetime, function()
+		if lifetime or solidTtl then
+			task.delay(lifetime or solidTtl, function()
 				if blocked[key] == b then blocked[key] = nil end
 				b:Destroy()
 			end)
 		end
 		return true
 	end
+	-- way out when no path leaves this spot at all: our own marks around it go
+	local function clearBlockersNear(p, r)
+		local n = 0
+		for key, b in blocked do
+			if b.Parent and (b.Position - p).Magnitude < r then
+				b:Destroy()
+				blocked[key] = nil
+				n += 1
+			end
+		end
+		return n
+	end
+	FARM.clearBlockersNear = clearBlockersNear
 	-- first solid thing a body-sized box hits along the path, or nil
 	-- only the stretch just ahead is checked (long routes get re-planned while walking);
 	-- one false hit on a far corner used to sink whole 1000-stud routes
@@ -250,6 +268,12 @@ return function(lib, win, tab)
 			end
 		end
 		islandBad[key] = os.clock()
+		-- fenced in by our own marks? drop the ones around and try once more
+		if clearBlockersNear(from, 25) > 0 then
+			islandBad[key] = nil
+			task.wait(0.8) -- navmesh rebuild
+			return direct(from)
+		end
 		return nil
 	end
 	FARM.computePath = computePath
@@ -280,7 +304,7 @@ return function(lib, win, tab)
 		reach = reach or 3
 		local deadline = os.clock() + (timeout or flags["Farm walk timeout"] or 120)
 		walking = true
-		local replans = 0
+		local replans, stucks = 0, 0
 		while walking and os.clock() < deadline do
 			local c, hum, root = char()
 			if not c then
@@ -320,7 +344,17 @@ return function(lib, win, tab)
 				if w.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
 				hum:MoveTo(w.Position)
 				local t0 = os.clock()
-				while walking and os.clock() - t0 < 2 do
+				-- a waypoint well above our feet right next to us is a ledge we cannot climb
+				-- (the navmesh thinks it is a step): mark it and go round at once
+				local rise = w.Position.Y - (root.Position.Y - 3)
+				local flat = ((root.Position - w.Position) * Vector3.new(1, 0, 1)).Magnitude
+				if rise > 4.5 and flat < 6 and w.Action ~= Enum.PathWaypointAction.Jump then
+					addBlocker({ Position = w.Position, Normal = Vector3.zero }, 120)
+					stucks += 1
+					task.wait(0.7)
+					replan = true
+				end
+				while not replan and walking and os.clock() - t0 < 2 do
 					local d = ((root.Position - w.Position) * Vector3.new(1, 0, 1)).Magnitude
 					if d < 2.2 then break end
 					-- stuck: barely moved for 1.2 s -> jump once, then re-plan
@@ -337,6 +371,7 @@ return function(lib, win, tab)
 								addBlocker({ Position = root.Position + dir * 2.2, Normal = -dir }, 90)
 								task.wait(0.7)
 							end
+							stucks += 1
 							replan = true
 							break
 						end
@@ -352,7 +387,8 @@ return function(lib, win, tab)
 				end
 			end
 			replans += 1
-			if replans > 80 then break end
+			-- stuck again and again on the way: give up on this goal, the caller picks another
+			if replans > 80 or stucks >= 6 then break end
 		end
 		walking = false
 		table.clear(pathPoints)
@@ -709,32 +745,62 @@ return function(lib, win, tab)
 		return out
 	end
 	-- the player's way: put it on hotbar slot 8 (what pressing 8 over it in the backpack does),
-	-- 8 to take it, one click to use it
+	-- 8 to take it (one press, the equip takes a few seconds), one click to use it
+	local consumeFail = {} -- item -> time it would not be used (energy drinks while full etc.)
 	function FARM.consume(action)
 		local list = consumables(action)
-		local e = list[1]
+		local e
+		for _, x in list do
+			if not (consumeFail[x.item] and os.clock() - consumeFail[x.item] < 300) then
+				e = x
+				break
+			end
+		end
 		if not e then return false end
 		local item = e.item
 		status((action == "Eat" and "eating " or "drinking ") .. item.Name)
 		closeUI()
-		pcall(function() Remotes.AddToHotbar:FireServer(item, "8") end)
-		task.wait(0.4 + math.random() * 0.2)
-		tap(Enum.KeyCode.Eight)
 		local me = rsMe()
-		local eq = me and me.Status.GameplayVariables:FindFirstChild("EquippedTool")
-		local t0 = os.clock()
-		while os.clock() - t0 < 2.5 and not (eq and eq.Value == item) do task.wait(0.05) end
-		if not (eq and eq.Value == item) then
+		local gvf = me and me.Status.GameplayVariables
+		local eq = gvf and gvf:FindFirstChild("EquippedTool")
+		local hb = gvf and gvf:FindFirstChild("Hotbar")
+		local slot8 = hb and hb:FindFirstChild("Hotbar8")
+		if not (slot8 and slot8.Value == item) then
+			pcall(function() Remotes.AddToHotbar:FireServer(item, "8") end)
+			local t0 = os.clock()
+			while os.clock() - t0 < 2 and not (slot8 and slot8.Value == item) do task.wait(0.05) end
+		end
+		local function inHand() return eq and eq.Value == item end
+		if not inHand() then
+			task.wait(0.3)
+			tap(Enum.KeyCode.Eight)
+			local t0 = os.clock()
+			while os.clock() - t0 < 6 and not inHand() do task.wait(0.05) end
+		end
+		if not inHand() then
 			status("could not take " .. item.Name .. " in hand")
 			return false
 		end
-		task.wait(0.9 + math.random() * 0.3) -- equip animation
+		local before = { item:GetAttribute("Durability"), item:GetAttribute("Amount"), item.Parent }
+		local h0, w0 = FARM.needs()
+		task.wait(1.4 + math.random() * 0.3) -- equip animation
 		local vp = workspace.CurrentCamera.ViewportSize
 		pcall(function() VIM:SendMouseButtonEvent(vp.X / 2, vp.Y / 2, 0, true, game, 0) end)
-		task.wait(0.08)
+		task.wait(0.12)
 		pcall(function() VIM:SendMouseButtonEvent(vp.X / 2, vp.Y / 2, 0, false, game, 0) end)
-		task.wait(3.5)
-		return true
+		-- used = the item changed or the bar went up
+		local function changed()
+			local h1, w1 = FARM.needs()
+			return item:GetAttribute("Durability") ~= before[1] or item:GetAttribute("Amount") ~= before[2]
+				or item.Parent ~= before[3] or h1 > h0 + 0.005 or w1 > w0 + 0.005
+		end
+		local t0 = os.clock()
+		while os.clock() - t0 < 6 and not changed() do task.wait(0.1) end
+		local used = changed()
+		task.wait(1.5)
+		status(used and ("used " .. item.Name) or ("could not use " .. item.Name))
+		if not used then consumeFail[item] = os.clock() end
+		return used
 	end
 	-- eat / drink from the bag while below the threshold; true if anything was used
 	function FARM.feed()
