@@ -113,11 +113,31 @@ return function(lib, win, tab)
 	local pathPoints = {} -- for drawing
 	local pathFrom = 1 -- waypoint we are walking towards
 	local walking = false
+	-- movement goes through Humanoid:Move every frame right after the game's own controls,
+	-- exactly like holding WASD (MoveTo stalled for good in some spots of the metro while
+	-- Move kept working); driveTarget is the point to head for, nil = stand
+	local driveTarget
+	RunService:BindToRenderStep("delta_farm_drive", Enum.RenderPriority.Character.Value + 1, function()
+		if not driveTarget then return end
+		local _, hum, root = char()
+		if not (hum and root) then return end
+		local d = (driveTarget - root.Position) * Vector3.new(1, 0, 1)
+		hum:Move(d.Magnitude > 0.4 and d.Unit or Vector3.zero, false)
+	end)
+	local function driveTo(p)
+		driveTarget = p
+	end
+	local function driveStop()
+		if driveTarget then
+			driveTarget = nil
+			local _, hum = char()
+			if hum then hum:Move(Vector3.zero, false) end
+		end
+	end
 	function FARM.stopWalking()
 		walking = false
 		table.clear(pathPoints)
-		local _, hum, root = char()
-		if hum and root then hum:MoveTo(root.Position) end
+		driveStop()
 	end
 
 	-- walks to goal; true when within `reach` studs
@@ -142,19 +162,21 @@ return function(lib, win, tab)
 	}
 	-- a small no-go box where the wall was hit (whole-building meshes would block everything)
 	-- lifetime: walls found on a path stay for the session, spots we got stuck at for 90 s.
-	local function addBlocker(hit, lifetime)
+	local function addBlocker(hit, lifetime, forceSolid)
 		local p = hit.Position
 		local key = math.floor(p.X / 2) .. "," .. math.floor(p.Y / 4) .. "," .. math.floor(p.Z / 2)
 		if blocked[key] then return false end
 		-- a solid mark next to us fences us in (the navmesh carves a hole around it): those are
 		-- only ever soft, and solid ones expire too, a wrong one must not last the whole raid
 		local _, _, me = char()
-		if lifetime == nil and me and (me.Position - p).Magnitude < 6 then lifetime = 45 end
+		if lifetime == nil and not forceSolid and me and (me.Position - p).Magnitude < 6 then lifetime = 45 end
 		local solidTtl = lifetime == nil and 150 or nil
 		local b = Instance.new("Part")
 		-- wall marks sit inside the real wall: solid, so the navmesh surely carves them out.
 		-- stuck marks sit next to us: never solid (they used to fence the bot in)
-		b.Anchored, b.CanCollide, b.CanQuery, b.CanTouch, b.CastShadow = true, lifetime == nil, false, false, false
+		-- the navmesh only carves solid parts: stuck marks are solid too (short-lived, kept
+		-- clear of us), soft ones only ever steered nothing and sent us into the same wall again
+		b.Anchored, b.CanCollide, b.CanQuery, b.CanTouch, b.CastShadow = true, lifetime == nil or forceSolid == true, false, false, false
 		b.Transparency = 1
 		b.Size = Vector3.new(4, 7, 4)
 		b.CFrame = CFrame.new(p - hit.Normal * 1)
@@ -313,6 +335,7 @@ return function(lib, win, tab)
 			end
 			if (root.Position - goal) * Vector3.new(1, 0.3, 1) == Vector3.zero or ((root.Position - goal) * Vector3.new(1, 0.3, 1)).Magnitude <= reach then
 				walking = false
+				driveStop()
 				table.clear(pathPoints)
 				return true
 			end
@@ -322,8 +345,9 @@ return function(lib, win, tab)
 				local d = (goal - root.Position).Magnitude
 				replans += 1
 				if d < 5 and not workspace:Raycast(root.Position, goal - root.Position, groundCheck()) then
-					hum:MoveTo(goal)
+					driveTo(goal)
 					task.wait(0.8)
+					driveStop()
 				else
 					task.wait(0.5)
 				end
@@ -342,14 +366,15 @@ return function(lib, win, tab)
 				local w = wps[i]
 				pathFrom = i
 				if w.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
-				hum:MoveTo(w.Position)
+				-- head a waypoint ahead (smooth corners), but count arrival at this one
+				driveTo((wps[i + 1] and ((wps[i + 1].Position - w.Position).Magnitude < 6)) and wps[i + 1].Position or w.Position)
 				local t0 = os.clock()
 				-- a waypoint well above our feet right next to us is a ledge we cannot climb
 				-- (the navmesh thinks it is a step): mark it and go round at once
 				local rise = w.Position.Y - (root.Position.Y - 3)
 				local flat = ((root.Position - w.Position) * Vector3.new(1, 0, 1)).Magnitude
 				if rise > 4.5 and flat < 6 and w.Action ~= Enum.PathWaypointAction.Jump then
-					addBlocker({ Position = w.Position, Normal = Vector3.zero }, 120)
+					addBlocker({ Position = w.Position, Normal = Vector3.zero }, 60, true)
 					stucks += 1
 					task.wait(0.7)
 					replan = true
@@ -368,7 +393,7 @@ return function(lib, win, tab)
 							local dir = (w.Position - root.Position) * Vector3.new(1, 0, 1)
 							if dir.Magnitude > 0.1 then
 								dir = dir.Unit
-								addBlocker({ Position = root.Position + dir * 2.2, Normal = -dir }, 90)
+								addBlocker({ Position = root.Position + dir * 2.7, Normal = -dir }, 40, true)
 								task.wait(0.7)
 							end
 							stucks += 1
@@ -391,6 +416,7 @@ return function(lib, win, tab)
 			if replans > 80 or stucks >= 6 then break end
 		end
 		walking = false
+		driveStop()
 		table.clear(pathPoints)
 		local _, _, root = char()
 		return root ~= nil and ((root.Position - goal) * Vector3.new(1, 0.3, 1)).Magnitude <= reach + 1
@@ -738,7 +764,8 @@ return function(lib, win, tab)
 			local it = ReplicatedStorage.ItemsList:FindFirstChild(d.Name)
 			local pr = it and it:FindFirstChild("ItemProperties")
 			if pr and pr:GetAttribute("ActionName") == action and d.Parent and d.Parent.Name == "Inventory" then
-				table.insert(out, { item = d, price = tonumber(pr:GetAttribute("Price")) or 0 })
+				local c = pr:FindFirstChild("Consumable")
+				table.insert(out, { item = d, price = tonumber(pr:GetAttribute("Price")) or 0, cfg = c and c:GetAttributes() or {} })
 			end
 		end
 		table.sort(out, function(a, b) return a.price < b.price end)
@@ -747,18 +774,16 @@ return function(lib, win, tab)
 	-- the player's way: put it on hotbar slot 8 (what pressing 8 over it in the backpack does),
 	-- 8 to take it (one press, the equip takes a few seconds), one click to use it
 	local consumeFail = {} -- item -> time it would not be used (energy drinks while full etc.)
-	function FARM.consume(action)
-		local list = consumables(action)
-		local e
-		for _, x in list do
-			if not (consumeFail[x.item] and os.clock() - consumeFail[x.item] < 300) then
-				e = x
-				break
-			end
+	-- chooser(list) may pick another entry than the cheapest (medicine by effect)
+	function FARM.consume(action, chooser)
+		local list = {}
+		for _, x in consumables(action) do
+			if not (consumeFail[x.item] and os.clock() - consumeFail[x.item] < 300) then table.insert(list, x) end
 		end
+		local e = chooser and chooser(list) or (not chooser and list[1])
 		if not e then return false end
 		local item = e.item
-		status((action == "Eat" and "eating " or "drinking ") .. item.Name)
+		status((action == "Eat" and "eating " or action == "Drink" and "drinking " or "using ") .. item.Name)
 		closeUI()
 		local me = rsMe()
 		local gvf = me and me.Status.GameplayVariables
@@ -783,6 +808,13 @@ return function(lib, win, tab)
 		end
 		local before = { item:GetAttribute("Durability"), item:GetAttribute("Amount"), item.Parent }
 		local h0, w0 = FARM.needs()
+		local function vitals()
+			local _, hum = char()
+			local me2 = rsMe()
+			local b = me2 and me2.Status.GameplayVariables:FindFirstChild("Bleeding")
+			return hum and hum.Health or 0, b and tonumber(b:GetAttribute("Value")) or 0
+		end
+		local hp0, bl0 = vitals()
 		task.wait(1.4 + math.random() * 0.3) -- equip animation
 		local vp = workspace.CurrentCamera.ViewportSize
 		pcall(function() VIM:SendMouseButtonEvent(vp.X / 2, vp.Y / 2, 0, true, game, 0) end)
@@ -791,17 +823,46 @@ return function(lib, win, tab)
 		-- used = the item changed or the bar went up
 		local function changed()
 			local h1, w1 = FARM.needs()
+			local hp1, bl1 = vitals()
 			return item:GetAttribute("Durability") ~= before[1] or item:GetAttribute("Amount") ~= before[2]
 				or item.Parent ~= before[3] or h1 > h0 + 0.005 or w1 > w0 + 0.005
+				or hp1 > hp0 + 1 or bl1 < bl0 - 1
 		end
 		local t0 = os.clock()
-		while os.clock() - t0 < 6 and not changed() do task.wait(0.1) end
+		local useTime = tonumber(e.cfg and e.cfg.UseTime) or 3
+		while os.clock() - t0 < math.max(6, useTime + 3) and not changed() do task.wait(0.1) end
 		local used = changed()
 		task.wait(1.5)
 		status(used and ("used " .. item.Name) or ("could not use " .. item.Name))
 		if not used then consumeFail[item] = os.clock() end
 		return used
 	end
+	-- medicine by what it does (ItemProperties.Consumable: Healing, Bleeding, Fractures, UseTime)
+	--   "bleed": the cheapest that stops it (bandage / wound dressing), the big kit last
+	--   "hp": AI2 for small losses, the IFAK when badly hurt or nothing else
+	--   "fracture": IFAK
+	function FARM.medicate(kind, hpFrac)
+		return FARM.consume("Heal", function(list)
+			local best, bestScore
+			for _, e in list do
+				local c = e.cfg or {}
+				local heal, bleed = tonumber(c.Healing) or 0, -(tonumber(c.Bleeding) or 0)
+				local score
+				if kind == "bleed" and bleed >= 50 then
+					score = bleed - (e.item.Name == "IFAK" and 1000 or 0) - e.price / 1000
+				elseif kind == "hp" and heal >= 20 then
+					local big = heal >= 80
+					score = ((hpFrac or 1) < 0.35) == big and 100 or 50
+					score -= e.price / 10000
+				elseif kind == "fracture" and c.Fractures then
+					score = 100
+				end
+				if score and (not bestScore or score > bestScore) then best, bestScore = e, score end
+			end
+			return best
+		end)
+	end
+
 	-- eat / drink from the bag while below the threshold; true if anything was used
 	function FARM.feed()
 		if flags["Farm eat"] == false then return false end
@@ -1351,6 +1412,8 @@ return function(lib, win, tab)
 		getgenv().__delta_farm_task = nil
 		walking = false
 		RunService:UnbindFromRenderStep("delta_farm_aim")
+		RunService:UnbindFromRenderStep("delta_farm_drive")
+		pcall(driveStop)
 		stripFolder:Destroy()
 		blockFolder:Destroy()
 	end)
